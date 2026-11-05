@@ -1,0 +1,1 @@
+{"name":"react-custom-output","scripts":{"build":"vite build"},"dependencies":{"react":"^19.0.0"},"devDependencies":{"vite":"^7.0.0"}}

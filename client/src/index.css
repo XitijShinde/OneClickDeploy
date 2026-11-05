@@ -1,0 +1,51 @@
+@import "tailwindcss";
+
+@theme {
+  --color-page: #e8eef3;
+  --color-sheet: #f8fafb;
+  --color-ink: #13243a;
+  --color-muted: #4e6074;
+  --color-route: #1f3fb8;
+  --color-route-soft: #d8e0fa;
+  --color-line: #b7c4d1;
+  --color-good: #11694a;
+  --color-good-soft: #d5efe4;
+  --color-caution: #7a4b00;
+  --color-caution-soft: #fbe9c4;
+  --color-bad: #9f2231;
+  --font-display: "Bricolage Grotesque Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+body {
+  background: var(--color-page);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+:focus-visible {
+  outline: 3px solid var(--color-route);
+  outline-offset: 3px;
+}
+
+.route-line {
+  background-image: linear-gradient(to right, var(--color-route) 55%, transparent 0);
+  background-size: 12px 2px;
+  background-repeat: repeat-x;
+  background-position: center;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .route-line.is-moving {
+    animation: route-move 700ms linear infinite;
+  }
+
+  @keyframes route-move {
+    to {
+      background-position-x: 12px;
+    }
+  }
+}
