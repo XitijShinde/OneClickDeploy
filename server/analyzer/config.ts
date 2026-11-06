@@ -5,13 +5,21 @@ export const LIMITS = {
   extractedBytes: 300 * 1024 * 1024,
   fileBytes: 50 * 1024 * 1024,
 
-  // Claude limits: these keep cost predictable on any project size.
-  claudeRounds: 2,
+  // AI limits: these keep cost predictable on any project size.
+  aiRounds: 2,
   extraFilesPerRequest: 5,
   bytesPerFile: 8 * 1024,
   totalCodeBytes: 20 * 1024,
   fileTreeBytes: 6 * 1024,
   maxOutputTokens: 800,
+
+  // The explanation is one extra call. It writes far more text than the
+  // deployment choice, so it gets its own, larger limits.
+  explainCodeBytes: 24 * 1024,
+  explainOutputTokens: 3_000,
+  explainThinkingBudget: 1_000,
+  explainFiles: 40,
+  explainFolders: 25,
 } as const;
 
 export const IGNORED_DIRS = new Set([

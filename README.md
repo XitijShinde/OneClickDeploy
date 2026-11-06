@@ -6,7 +6,10 @@ The analyzer scans a project zip, summarizes it, and recommends where to deploy 
 
 1. Install Node.js 22 or newer.
 2. Run `npm install`.
-3. Copy `.env.example` to `.env`. Add `ANTHROPIC_API_KEY` to enable the AI fallback.
+3. Copy `.env.example` to `.env`. Add a free `GEMINI_API_KEY` from
+   https://aistudio.google.com/apikey to enable the AI analysis and the
+   detailed explanation. Set `LLM_PROVIDER=anthropic` with `ANTHROPIC_API_KEY`
+   to use Claude instead.
 
 ## Commands
 

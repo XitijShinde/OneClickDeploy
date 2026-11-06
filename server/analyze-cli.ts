@@ -7,7 +7,7 @@ import { extractZip } from "./analyzer/extract.js";
 const args = process.argv.slice(2);
 const target = args.find((arg) => !arg.startsWith("--"));
 if (!target) {
-  console.error("Usage: npm run analyze -- <project.zip or folder> [--ai]");
+  console.error("Usage: npm run analyze -- <project.zip or folder> [--ai] [--explain]");
   process.exit(1);
 }
 
@@ -22,6 +22,7 @@ try {
     projectName: path.basename(input, path.extname(input)),
     withheldSecretFiles: extracted.withheldSecretFiles,
     aiMode: args.includes("--ai") ? "always" : "auto",
+    explain: args.includes("--explain") ? "ai" : "rules",
   });
   console.log(JSON.stringify(plan, null, 2));
 } finally {

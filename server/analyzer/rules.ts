@@ -1,4 +1,4 @@
-import type { Plan, ProjectType, Service } from "../../shared/plan.js";
+import type { Explanation, Plan, ProjectType, Service } from "../../shared/plan.js";
 import { enabledPlatforms } from "./config.js";
 import type { AppCandidate, Evidence } from "./evidence.js";
 import type { ScanResult } from "./scan.js";
@@ -13,9 +13,11 @@ export type PlanInput = {
   warnings: string[];
   needsReview: boolean;
   analysis: Plan["analysis"];
+  explanation?: Explanation;
 };
 
-const DATABASE_NAMES = { postgres: "Postgres", mysql: "MySQL", mongodb: "MongoDB", sqlite: "SQLite" };
+export const DATABASE_NAMES = { postgres: "Postgres", mysql: "MySQL", mongodb: "MongoDB", sqlite: "SQLite" };
+export const PLATFORM_NAMES = { vercel: "Vercel", render: "Render", neon: "Neon" };
 const article = (word: string) => (/^[aeiou]/i.test(word) ? "an" : "a");
 const joinParts = (parts: string[]) =>
   parts.length < 2 ? parts.join("") : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
@@ -141,6 +143,7 @@ export function buildPlan(input: PlanInput, evidence: Evidence, withheldSecretFi
     warnings: warnings.map((line) => line.slice(0, 300)).slice(0, 20),
     supported: !needsReview && unavailable.length === 0,
     needsReview,
+    ...(input.explanation ? { explanation: input.explanation } : {}),
     analysis: input.analysis,
   };
 }

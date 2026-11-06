@@ -4,11 +4,11 @@ import path from "node:path";
 import { Router, type ErrorRequestHandler } from "express";
 import multer from "multer";
 import { PlanSchema, type Plan } from "../../shared/plan.js";
-import { analyzeProject, type AiMode } from "./analyze.js";
+import { analyzeProject, type AiMode, type ExplainMode } from "./analyze.js";
 import { LIMITS, enabledPlatforms } from "./config.js";
 import { UnsafeZipError, extractZip } from "./extract.js";
 
-const ANALYZER_VERSION = "2";
+const ANALYZER_VERSION = "3";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 type ProjectMeta = { hash: string; name: string; withheldSecretFiles: string[] };
@@ -55,8 +55,10 @@ export function createAnalyzerRouter(dataDir: string): Router {
 
     const meta: ProjectMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     const aiMode: AiMode = req.query.ai === "always" ? "always" : "auto";
+    // "explain=ai" is what the "Explain in more detail" button asks for.
+    const explain: ExplainMode = req.query.explain === "ai" ? "ai" : "rules";
     const key = crypto.createHash("sha256")
-      .update([ANALYZER_VERSION, meta.hash, aiMode, enabledPlatforms().join(",")].join("|"))
+      .update([ANALYZER_VERSION, meta.hash, aiMode, explain, enabledPlatforms().join(",")].join("|"))
       .digest("hex");
     const cachePath = path.join(cacheDir, `${key}.json`);
 
@@ -72,8 +74,11 @@ export function createAnalyzerRouter(dataDir: string): Router {
       projectName: meta.name,
       withheldSecretFiles: meta.withheldSecretFiles,
       aiMode,
+      explain,
     });
-    fs.writeFileSync(cachePath, JSON.stringify(plan));
+    // A failed AI explanation isn't worth saving: the next click should retry.
+    const explainFailed = explain === "ai" && plan.explanation?.source !== "rules+ai";
+    if (!explainFailed) fs.writeFileSync(cachePath, JSON.stringify(plan));
     res.json(plan);
   });
 
