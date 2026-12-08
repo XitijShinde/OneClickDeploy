@@ -65,6 +65,13 @@ The whole project is ours to change, `server/deploy/` included.
 - `server/deploy/logs/diagnose.ts`: rules, then one checked AI call, then a fallback
 - `server/deploy/logs/session.ts`: one service's log during one deploy
 - `server/deploy/deployAll.ts`: the deploy order, backend then frontend then CORS
+- `server/deploy/vercel.ts`: the Vercel API calls (Rushikesh's)
+- `server/deploy/vercelDeploy.ts`: deploys one frontend and follows its build
+- `server/deploy/vercelAuth.ts`: whose Vercel account a deploy goes to
+- `server/deploy/integration.ts`: "Connect Vercel" sign-in routes (Rushikesh's)
+- `server/deploy/tokenStore.ts`, `crypto.ts`: encrypted Vercel tokens
+- `server/deploy/rateLimit.ts`, `cleanup.ts`: deploy limit and old-upload removal
+- `client/src/lib/vercel.ts`, `components/VercelStatus.tsx`: connection in the header
 - `server/deploy/records.ts`: one JSON record per deployment, for cleanup
 - `server/deploy/routes.ts`: `POST /projects/:id/deploy` and the SSE stream
 - `server/deploy/*.test.ts`: all deploy tests, against injected fake `fetch`
@@ -177,24 +184,29 @@ Done:
   "Coming soon"
 - A saved analysis with no plain explanation gets it written on the next cache
   hit (one AI call), saved back to the cache, and replayed after that
-- 224 passing tests
+- **Vercel is wired in**, merged from `rushikesh/vercel-deploy`. A full-stack
+  project deploys the backend to Render, then the website to Vercel with the
+  backend URL set, then restarts the backend with `FRONTEND_URL`. Verified
+  live for a website alone and a full-stack app (the live API allowed the live
+  website's origin)
+- The page asks for the settings a project needs. Only public-prefixed names go
+  to a frontend that has a backend, and typed values are hidden in logs
+- `test-projects/` is no longer gitignored, so every test fixture is committed
+- 247 passing tests, 1 skipped on Windows (symlinks)
 
 Not done:
-- **No Vercel adapter.** Frontends still can't be deployed, so a full-stack
-  project deploys its backend only and the frontend step reports itself as not
-  deployed. Steps 2 and 3 of the order (frontend build, then `FRONTEND_URL` for
-  CORS) are written in `deployAll.ts` but not wired
+- "Connect Vercel" sign-in has only been tested with mocks: it needs a Vercel
+  integration's client ID, secret and slug
+- A failed Vercel build has not been tried against the real API
 - No Neon database creation: `DATABASE_URL` has to be set by hand
 - No GitHub import, live-site verifier, or automatic repair
-- No login, rate limits, or upload cleanup. Anyone who can reach the server can
-  spend our GitHub and Render quota
+- No login for the site itself. Deploys are rate limited and uploads removed
+  after an hour, but anyone who can reach the server can spend our GitHub and
+  Render quota, and our Vercel quota while `ALLOW_DEV_VERCEL_TOKEN=true`
 
 ## Next tasks, in order
 
-1. **Vercel adapter** (`server/deploy/vercel.ts`), so a frontend can deploy.
-   Needs `VERCEL_TOKEN`. Then turn on steps 2 and 3 in `deployAll.ts`: build the
-   frontend with `apiUrlEnvVar` set to the Render URL, then
-   `updateEnvAndRedeploy` the backend with `FRONTEND_URL`.
+1. **Register the Vercel integration** and try "Connect Vercel" for real.
 
 2. **Neon database creation**, so `DATABASE_URL` isn't set by hand.
 
@@ -271,6 +283,10 @@ Not done:
 - The client repeats the five step names instead of importing
   `FRIENDLY_STAGES`, because importing a value from `shared/plan.ts` pulls
   Zod into the browser bundle (about 90 KB).
+- Vercel auth order: pasted token, then the visitor's own connection, then the
+  server token (only with `ALLOW_DEV_VERCEL_TOKEN=true`).
+- Cleanup only deletes Vercel projects made with the server token, so a
+  visitor's own sites are never touched.
 - The enrichment call may only **add** text. Severity, title and fix are copied
   from the rules, so the AI cannot remove or downgrade a blocker.
 

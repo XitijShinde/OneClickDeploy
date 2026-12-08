@@ -97,7 +97,9 @@ export function FailureCard({
 export function SuccessCard({ service }: { service: ServiceDeploy }) {
   return (
     <div className="border-2 border-good bg-good-soft px-4 py-5 sm:px-5">
-      <p className="font-display text-3xl font-extrabold">Your app is live!</p>
+      <p className="font-display text-3xl font-extrabold">
+        Your {service.role === "frontend" ? "website" : "backend"} is live!
+      </p>
       {service.summary && <p className="mt-2">{service.summary.message}</p>}
 
       {service.url && (
@@ -107,15 +109,20 @@ export function SuccessCard({ service }: { service: ServiceDeploy }) {
           rel="noreferrer noopener"
           className="mt-4 inline-block cursor-pointer bg-good px-6 py-3 font-medium text-white hover:bg-ink"
         >
-          Open your app
+          Open your {service.role === "frontend" ? "website" : "backend"}
         </a>
       )}
       {service.url && <p className="mt-2 font-mono text-sm break-all">{service.url}</p>}
 
-      <p className="mt-4 text-sm text-muted">
-        Free backends go to sleep when nobody uses them, so the first visit can take about a minute to answer. After
-        that it is quick.
-      </p>
+      {service.platform === "render" && (
+        <p className="mt-4 text-sm text-muted">
+          Free backends go to sleep when nobody uses them, so the first visit can take about a minute to answer. After
+          that it is quick.
+        </p>
+      )}
+      {service.platform === "vercel" && service.detail.includes("sign in") && (
+        <p className="mt-4 text-sm text-caution">{service.detail}</p>
+      )}
     </div>
   );
 }

@@ -7,7 +7,6 @@ import type { LogFollower } from "./render.js";
 // GET /v3/deployments/{id}/events. With follow=1 it streams, but the framing of
 // that stream isn't documented, so we use the plain JSON form and ask again
 // every few seconds, passing `since` so each reply only has new events.
-// Nothing deploys to Vercel yet; this is ready for when the adapter lands.
 
 const API_BASE = "https://api.vercel.com";
 

@@ -5,6 +5,25 @@ a demo. Newest layer first.
 
 ---
 
+## Deploying the website to Vercel
+
+The order matters, because each step needs the one before it:
+
+1. **Backend to Render.** Only now does the backend have an address.
+2. **Website to Vercel**, with that address set first. Vite and React bake it
+   into the files while building, so it can't be added afterwards.
+3. **Backend restarts** knowing the website's address (`FRONTEND_URL`). This is
+   CORS: a browser only lets a page call another site if that site allows it.
+
+Vercel needs no GitHub repo: we upload the files straight to its API.
+
+Whose account? A visitor can click **Connect Vercel** and use their own. For a
+demo, the server can use its own token instead. Either way the token stays on
+the server and never reaches the browser or the logs.
+
+Secrets: a website's code is public, so when there is a backend, only names
+like `VITE_...` or `NEXT_PUBLIC_...` are given to the website.
+
 ## Live logs and beginner explanations (`server/deploy/logs/`)
 
 ### The problem it solves

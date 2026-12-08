@@ -10,7 +10,6 @@ build/
 # Uploaded projects, extracted zips, plan cache and deployment records.
 # server/data/ is created at run time and can always be thrown away.
 data/
-test-projects/
 # Secrets. Only the .env.example template is committed.
 .env
 .env.*

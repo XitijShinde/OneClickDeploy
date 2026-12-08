@@ -260,3 +260,10 @@ describe("reading Vercel build events", () => {
     if (saved !== undefined) process.env.VERCEL_TOKEN = saved;
   });
 });
+
+describe("Vercel's opening lines", () => {
+  it("doesn't skip the install step because of the build machine line", () => {
+    expect(stageFor("Running build in Washington, D.C., USA (East) – iad1")).toBeNull();
+    expect(stageFor('Running "install" command: `npm install`...')?.stage).toBe("install");
+  });
+});

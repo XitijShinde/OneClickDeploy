@@ -1,10 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Router } from "express";
+import express, { Router, type Request } from "express";
 import type { DeployEvent, Deployment, Plan } from "../../shared/plan.js";
 import { analyzeProject } from "../analyzer/analyze.js";
-import { deployAll, type Reporter } from "./deployAll.js";
+import { backendsOf, deployAll, frontendsOf, type DeployAllOptions, type Reporter } from "./deployAll.js";
+import { readIntegrationConfigFromEnv, type IntegrationConfig } from "./integration.js";
+import { createDeployRateLimiter, type RateLimitOptions } from "./rateLimit.js";
 import { createDeploymentStore, type DeploymentStore } from "./records.js";
+import type { TokenStore } from "./tokenStore.js";
+import { resolveVercelAuth, type VercelAuth } from "./vercelAuth.js";
 
 // Deploying takes minutes, so the POST returns an id straight away and the work
 // carries on in the background. The website follows it on the stream route.
@@ -14,11 +18,37 @@ const FOLLOW_MS = 1_000;
 
 type ProjectMeta = { hash: string; name: string; withheldSecretFiles: string[]; fileCount?: number };
 
-export function createDeployRouter(dataDir: string, store: DeploymentStore = createDeploymentStore(dataDir)): Router {
+export type DeployRouterOptions = {
+  tokenStore?: TokenStore;
+  getIntegrationConfig?: () => IntegrationConfig;
+  rateLimit?: RateLimitOptions;
+};
+
+// Only the settings the plan asked for are accepted, so a request can't set
+// anything else on the services we create.
+function readEnvVars(req: Request, allowed: string[]): Record<string, string> | null {
+  const raw = req.body?.env ?? {};
+  if (typeof raw !== "object" || Array.isArray(raw)) return null;
+
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!allowed.includes(key) || typeof value !== "string" || value.length > 4_000) return null;
+    if (value !== "") env[key] = value;
+  }
+  return env;
+}
+
+export function createDeployRouter(
+  dataDir: string,
+  store: DeploymentStore = createDeploymentStore(dataDir),
+  options: DeployRouterOptions = {},
+): Router {
   const projectsDir = path.join(dataDir, "projects");
   const router = Router();
 
-  router.post("/projects/:id/deploy", async (req, res) => {
+  const limiter = createDeployRateLimiter(options.rateLimit);
+
+  router.post("/projects/:id/deploy", express.json({ limit: "64kb" }), limiter, async (req, res) => {
     const id = String(req.params.id);
     const metaPath = path.join(projectsDir, id, "meta.json");
     if (!UUID.test(id) || !fs.existsSync(metaPath)) {
@@ -46,11 +76,30 @@ export function createDeployRouter(dataDir: string, store: DeploymentStore = cre
       return;
     }
 
+    const envVars = readEnvVars(req, plan.requiredEnvVars);
+    if (!envVars) {
+      res.status(400).json({ error: "Those settings aren't ones this project asked for." });
+      return;
+    }
+
+    let vercel: VercelAuth | null = null;
+    if (frontendsOf(plan).length > 0) {
+      const config = (options.getIntegrationConfig ?? readIntegrationConfigFromEnv)();
+      const found = await resolveVercelAuth(req, options.tokenStore, config);
+      vercel = found.auth;
+      // A backend can still deploy alone; a website with no account can't.
+      if (!vercel && (found.error || backendsOf(plan).length === 0)) {
+        res.status(401).json({ error: found.error ?? "Connect your Vercel account before deploying." });
+        return;
+      }
+    }
+
     const record = store.create(id, meta.name);
     res.status(202).json({ deploymentId: record.id });
 
     // Deliberately not awaited: the reply has already been sent.
-    void runDeployment(record.id, { projectDir, projectName: meta.name, plan, cacheDir: path.join(dataDir, "cache") }, store);
+    const cacheDir = path.join(dataDir, "cache");
+    void runDeployment(record.id, { projectDir, projectName: meta.name, plan, cacheDir, envVars, vercel }, store);
   });
 
   router.get("/deployments/:id", (req, res) => {
@@ -135,7 +184,7 @@ export function createDeployRouter(dataDir: string, store: DeploymentStore = cre
 /** Runs one deployment, writing everything it learns into the record. */
 export async function runDeployment(
   deploymentId: string,
-  options: { projectDir: string; projectName: string; plan: Plan; cacheDir?: string },
+  options: Pick<DeployAllOptions, "projectDir" | "projectName" | "plan" | "cacheDir" | "envVars" | "vercel">,
   store: DeploymentStore,
 ): Promise<void> {
   const onEvent = (event: DeployEvent) => store.addEvent(deploymentId, event);
@@ -147,11 +196,7 @@ export async function runDeployment(
   };
 
   try {
-    const result = await deployAll(
-      { projectDir: options.projectDir, projectName: options.projectName, plan: options.plan, cacheDir: options.cacheDir },
-      onEvent,
-      reporter,
-    );
+    const result = await deployAll(options, onEvent, reporter);
     store.finish(deploymentId, { status: result.status, services: result.services, error: result.error });
   } catch (error) {
     const message = error instanceof Error ? error.message : "The deployment stopped unexpectedly.";
