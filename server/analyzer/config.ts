@@ -20,6 +20,36 @@ export const LIMITS = {
   explainThinkingBudget: 1_000,
   explainFiles: 40,
   explainFolders: 25,
+
+  // Deploy-readiness checks read source files themselves, with no AI.
+  readinessFiles: 800,
+  readinessFileBytes: 128 * 1024,
+  findingsPerCheck: 10,
+  totalFindings: 50,
+
+  // Streaming analysis. One upload gets at most aiCallsPerUpload AI calls.
+  aiCallsPerUpload: 2,
+  aiTimeoutMs: 20_000,
+  summaryOutputTokens: 600,
+  summaryThinkingBudget: 0,
+  enrichOutputTokens: 1_200,
+
+  // Pushing a backend to the bridge repository. GitHub's blob API refuses
+  // anything near 100 MB, and every file costs one API call.
+  pushFileBytes: 95 * 1024 * 1024,
+  pushFiles: 3_000,
+
+  // Explaining a failed deploy from its build log. One small call.
+  failureExplainTokens: 400,
+
+  // Live deploy logs and the one AI diagnosis per failed deploy.
+  logPollMs: 2_500,
+  logLinesPerDeployment: 1_500,
+  diagnosisLogLines: 150,
+  diagnosisSnippets: 3,
+  diagnosisSnippetLines: 40,
+  diagnosisOutputTokens: 1_200,
+  codeFixLines: 30,
 } as const;
 
 export const IGNORED_DIRS = new Set([
@@ -48,6 +78,18 @@ export function isSecretFile(filePath: string): boolean {
     /^(\.npmrc|\.netrc|\.pypirc|credentials\.json|secrets?\.(json|ya?ml|toml))$/.test(name) ||
     /^(service-?account|firebase-adminsdk).*\.json$/.test(name)
   );
+}
+
+// Variables the hosting platform, the shell or the build tool sets by itself.
+// The user never has to set these, so they are never listed as required.
+const PROVIDED_ENV_VARS = new Set([
+  "PORT", "NODE_ENV", "CI", "RENDER", "IS_PULL_REQUEST", "VERCEL",
+  "PATH", "HOME", "PWD", "DEV", "PROD", "MODE", "SSR", "BASE_URL",
+]);
+const PROVIDED_ENV_PREFIXES = ["RENDER_", "VERCEL_"];
+
+export function isPlatformEnvVar(name: string): boolean {
+  return PROVIDED_ENV_VARS.has(name) || PROVIDED_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
 
 export function enabledPlatforms(): string[] {

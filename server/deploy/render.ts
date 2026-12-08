@@ -1,0 +1,412 @@
+import { isAllowedCommand } from "../analyzer/commands.js";
+import type { FetchLike } from "./github.js";
+
+// Render runs the backend as a service that stays up. It can only deploy from a
+// Git repository, which github.ts has already created, so this file's job is to
+// create the service, watch the deploy, and report what happened in words a
+// beginner can act on.
+const API_BASE = "https://api.render.com/v1";
+
+export type RenderOptions = {
+  apiKey?: string;
+  ownerId?: string;
+  region?: string;
+  fallbackServiceId?: string;
+  fetchImpl?: FetchLike;
+  pollMs?: number;
+  timeoutMs?: number;
+  wakeTimeoutMs?: number;
+  // Called as soon as the service exists, so its logs can be followed.
+  onServiceCreated?: (serviceId: string) => void;
+};
+
+export type RenderRuntime = "node" | "python" | "docker";
+
+export type DeployRequest = {
+  name: string;
+  repoUrl: string;
+  branch: string;
+  rootDir: string; // "" means the repository root.
+  runtime: RenderRuntime;
+  buildCommand: string | null;
+  startCommand: string | null;
+  dockerfilePath?: string;
+  envVars: Record<string, string>;
+};
+
+export type RenderStage = "building" | "starting" | "waking" | "live" | "failed";
+export type OnStage = (stage: RenderStage, detail: string) => void;
+
+export type RenderResult = {
+  serviceId: string;
+  url: string | null;
+  status: "live" | "failed";
+  sharedService: boolean;
+  note?: string;
+  logs?: string[];
+  failureStatus?: string;
+};
+
+export type Settings = {
+  apiKey: string;
+  ownerId: string;
+  region: string;
+  fallbackServiceId: string;
+  fetchImpl: FetchLike;
+  pollMs: number;
+  timeoutMs: number;
+  wakeTimeoutMs: number;
+};
+
+export type ApiResponse = { status: number; ok: boolean; body: any };
+
+// Render's deploy statuses, grouped into the four we show the user.
+const BUILDING = new Set(["created", "queued", "build_in_progress"]);
+const STARTING = new Set(["pre_deploy_in_progress", "update_in_progress"]);
+const FAILED = new Set(["build_failed", "update_failed", "pre_deploy_failed", "canceled", "deactivated"]);
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export function settings(options: RenderOptions): Settings {
+  const apiKey = options.apiKey ?? process.env.RENDER_API_KEY ?? "";
+  const ownerId = options.ownerId ?? process.env.RENDER_OWNER_ID ?? "";
+  if (!apiKey) throw new Error("RENDER_API_KEY isn't set, so we can't create the backend service. Add it to .env.");
+  if (!ownerId) throw new Error("RENDER_OWNER_ID isn't set, so Render doesn't know which account to use. Add it to .env.");
+
+  return {
+    apiKey,
+    ownerId,
+    region: options.region ?? process.env.RENDER_REGION ?? "oregon",
+    fallbackServiceId: options.fallbackServiceId ?? process.env.RENDER_FALLBACK_SERVICE_ID ?? "",
+    fetchImpl: options.fetchImpl ?? ((url, init) => fetch(url, init)),
+    pollMs: options.pollMs ?? 5_000,
+    timeoutMs: options.timeoutMs ?? 10 * 60_000,
+    wakeTimeoutMs: options.wakeTimeoutMs ?? 90_000,
+  };
+}
+
+// No message here ever includes the API key.
+function fail(result: ApiResponse, action: string): never {
+  const detail = String(result.body?.message ?? result.body?.error ?? "").slice(0, 200);
+  const said = detail ? ` Render said: ${detail}` : "";
+
+  if (result.status === 401) throw new Error("Render rejected the API key. Check RENDER_API_KEY in .env.");
+  if (result.status === 403) throw new Error(`Render refused permission while ${action}.${said}`);
+  if (result.status === 404) throw new Error(`Render couldn't find what we asked for while ${action}. Check RENDER_OWNER_ID in .env.`);
+  if (result.status === 429) throw new Error(`Render's rate limit was reached while ${action}. Wait a minute and try again.`);
+  throw new Error(`Render returned ${result.status} while ${action}.${said}`);
+}
+
+export async function request(s: Settings, route: string, init: { method?: string; body?: unknown } = {}): Promise<ApiResponse> {
+  let response: Response;
+  try {
+    response = await s.fetchImpl(`${API_BASE}${route}`, {
+      method: init.method ?? "GET",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        authorization: `Bearer ${s.apiKey}`,
+      },
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    });
+  } catch {
+    throw new Error("We couldn't reach Render. Check your internet connection and try again.");
+  }
+
+  const text = await response.text().catch(() => "");
+  let body: unknown = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = null;
+  }
+  return { status: response.status, ok: response.ok, body };
+}
+
+// Render service names allow letters, numbers and hyphens.
+export function serviceName(name: string): string {
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/g, "");
+  return slug || "service";
+}
+
+/**
+ * Render has one build command where our plan has an install step and a build
+ * step. Each part is checked against the allowlist on its own, so joining them
+ * can't smuggle in a command we never approved.
+ */
+export function renderBuildCommand(installCommand: string | null, buildCommand: string | null): string | null {
+  const parts = [installCommand, buildCommand].filter((part): part is string => Boolean(part));
+  for (const part of parts) {
+    if (!isAllowedCommand(part)) throw new Error(`The command "${part.slice(0, 80)}" isn't one we allow, so we won't send it to Render.`);
+  }
+  return parts.length > 0 ? parts.join(" && ") : null;
+}
+
+function envVarList(envVars: Record<string, string>): { key: string; value: string }[] {
+  return Object.entries(envVars)
+    .filter(([key]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+    .map(([key, value]) => ({ key, value: String(value).slice(0, 4_000) }));
+}
+
+function serviceBody(s: Settings, request: DeployRequest) {
+  const build = renderBuildCommand(null, request.buildCommand);
+  if (request.startCommand && !isAllowedCommand(request.startCommand)) {
+    throw new Error(`The start command "${request.startCommand.slice(0, 80)}" isn't one we allow, so we won't send it to Render.`);
+  }
+
+  // Docker builds take the Dockerfile; everything else takes commands.
+  const envSpecificDetails =
+    request.runtime === "docker"
+      ? { dockerfilePath: request.dockerfilePath ?? "Dockerfile", dockerContext: "." }
+      : { buildCommand: build ?? "", startCommand: request.startCommand ?? "" };
+
+  return {
+    type: "web_service",
+    name: serviceName(request.name),
+    ownerId: s.ownerId,
+    repo: request.repoUrl,
+    branch: request.branch,
+    rootDir: request.rootDir,
+    autoDeploy: "no",
+    envVars: envVarList(request.envVars),
+    serviceDetails: {
+      runtime: request.runtime,
+      plan: "free",
+      region: s.region,
+      envSpecificDetails,
+    },
+  };
+}
+
+// Render refuses free services on some accounts. That is the one failure the
+// shared fallback service exists for.
+function freePlanRefused(result: ApiResponse): boolean {
+  if (result.status !== 400 && result.status !== 402 && result.status !== 409) return false;
+  return /free|plan|payment|billing|quota/i.test(String(result.body?.message ?? result.body?.error ?? ""));
+}
+
+export async function fetchRecentLogs(serviceId: string, options: RenderOptions = {}, limit = 150): Promise<string[]> {
+  const s = settings(options);
+  const query = `?ownerId=${encodeURIComponent(s.ownerId)}&resource=${encodeURIComponent(serviceId)}&limit=${Math.min(limit, 200)}`;
+  const result = await request(s, `/logs${query}`);
+  if (!result.ok) return [];
+
+  // Render returns the newest first by default; logs read oldest first.
+  const rows: any[] = Array.isArray(result.body?.logs) ? [...result.body.logs] : [];
+  rows.sort((a, b) => String(a?.timestamp ?? "").localeCompare(String(b?.timestamp ?? "")));
+  return rows
+    .map((row) => String(row?.message ?? "").replace(/\s+$/, ""))
+    .filter(Boolean)
+    .slice(-limit);
+}
+
+async function latestDeploy(s: Settings, serviceId: string): Promise<{ id: string; status: string } | null> {
+  const result = await request(s, `/services/${encodeURIComponent(serviceId)}/deploys?limit=1`);
+  if (!result.ok) fail(result, "checking the deploy");
+  const first = Array.isArray(result.body) ? result.body[0]?.deploy : null;
+  return first ? { id: String(first.id ?? ""), status: String(first.status ?? "") } : null;
+}
+
+async function serviceUrl(s: Settings, serviceId: string): Promise<string | null> {
+  const result = await request(s, `/services/${encodeURIComponent(serviceId)}`);
+  if (!result.ok) return null;
+  const url = result.body?.serviceDetails?.url ?? result.body?.service?.serviceDetails?.url;
+  return typeof url === "string" && url ? url : null;
+}
+
+/**
+ * Watches one deploy until it is live or has failed. Reports each stage as it
+ * changes, so the website can show progress instead of a spinner.
+ */
+async function watchDeploy(
+  s: Settings,
+  serviceId: string,
+  onStage: OnStage,
+  alreadyReported: RenderStage | null = null,
+): Promise<{ status: "live" | "failed"; failureStatus?: string }> {
+  const deadline = Date.now() + s.timeoutMs;
+  // The caller has usually announced "building" already, so don't repeat it.
+  let reported: RenderStage | null = alreadyReported;
+
+  while (Date.now() < deadline) {
+    const deploy = await latestDeploy(s, serviceId);
+    const status = deploy?.status ?? "";
+
+    if (status === "live") {
+      return { status: "live" };
+    }
+    if (FAILED.has(status)) {
+      return { status: "failed", failureStatus: status };
+    }
+
+    const stage: RenderStage = STARTING.has(status) ? "starting" : "building";
+    if (stage !== reported) {
+      reported = stage;
+      onStage(stage, stage === "building" ? "Render is installing and building the code." : "The build is done. Starting the server.");
+    }
+
+    await sleep(s.pollMs);
+  }
+
+  return { status: "failed", failureStatus: "timed_out" };
+}
+
+/**
+ * Asks the deployed site for a reply. A free Render service sleeps when idle,
+ * so the first request after a pause can take the better part of a minute.
+ */
+export async function waitForSite(url: string, options: RenderOptions = {}, onStage?: OnStage): Promise<boolean> {
+  const s = settings(options);
+  const deadline = Date.now() + s.wakeTimeoutMs;
+  let told = false;
+
+  while (Date.now() < deadline) {
+    try {
+      const response = await s.fetchImpl(url, { method: "GET" });
+      if (response.status < 500) return true;
+    } catch {
+      // Not answering yet.
+    }
+
+    if (!told) {
+      told = true;
+      onStage?.("waking", "The service is starting up. A free backend can take up to a minute to answer.");
+    }
+    await sleep(Math.min(s.pollMs, 5_000));
+  }
+
+  return false;
+}
+
+async function replaceEnvVars(s: Settings, serviceId: string, envVars: Record<string, string>): Promise<void> {
+  const result = await request(s, `/services/${encodeURIComponent(serviceId)}/env-vars`, {
+    method: "PUT",
+    body: envVarList(envVars),
+  });
+  if (!result.ok) fail(result, "setting the environment variables");
+}
+
+async function triggerDeploy(s: Settings, serviceId: string): Promise<void> {
+  const result = await request(s, `/services/${encodeURIComponent(serviceId)}/deploys`, { method: "POST", body: { clearCache: "do_not_clear" } });
+  if (!result.ok) fail(result, "starting the deploy");
+}
+
+// Points the one shared demo service at a new repository. Used only when Render
+// refuses to create a service for us.
+async function useFallbackService(s: Settings, request_: DeployRequest, onStage: OnStage): Promise<string> {
+  const body = serviceBody(s, request_);
+  const result = await request(s, `/services/${encodeURIComponent(s.fallbackServiceId)}`, {
+    method: "PATCH",
+    body: {
+      repo: body.repo,
+      branch: body.branch,
+      rootDir: body.rootDir,
+      autoDeploy: "no",
+      serviceDetails: { envSpecificDetails: body.serviceDetails.envSpecificDetails },
+    },
+  });
+  if (!result.ok) fail(result, "reusing the shared demo service");
+
+  await replaceEnvVars(s, s.fallbackServiceId, request_.envVars);
+  onStage("building", "Reusing the shared demo service, because Render wouldn't create a new one.");
+  await triggerDeploy(s, s.fallbackServiceId);
+  return s.fallbackServiceId;
+}
+
+/** Creates a Render web service from a Git repository and waits for it to go live. */
+export async function deployToRender(
+  deployRequest: DeployRequest,
+  onStage: OnStage = () => {},
+  options: RenderOptions = {},
+): Promise<RenderResult> {
+  const s = settings(options);
+  const body = serviceBody(s, deployRequest);
+
+  let serviceId: string;
+  let sharedService = false;
+  let note: string | undefined;
+
+  const created = await request(s, "/services", { method: "POST", body });
+
+  if (created.ok) {
+    serviceId = String(created.body?.service?.id ?? "");
+    if (!serviceId) throw new Error("Render created the service but didn't tell us its id.");
+    onStage("building", "Render is installing and building the code.");
+  } else if (freePlanRefused(created) && s.fallbackServiceId) {
+    serviceId = await useFallbackService(s, deployRequest, onStage);
+    sharedService = true;
+    note = "Using shared demo service";
+  } else if (freePlanRefused(created)) {
+    fail(created, "creating the service. Render wouldn't allow a free service, and RENDER_FALLBACK_SERVICE_ID isn't set");
+  } else {
+    fail(created, "creating the service");
+  }
+
+  options.onServiceCreated?.(serviceId);
+  const watched = await watchDeploy(s, serviceId, onStage, "building");
+
+  if (watched.status === "failed") {
+    const logs = await fetchRecentLogs(serviceId, options);
+    onStage("failed", watched.failureStatus === "timed_out" ? "The deploy didn't finish in ten minutes." : "The deploy failed.");
+    return { serviceId, url: null, status: "failed", sharedService, note, logs, failureStatus: watched.failureStatus };
+  }
+
+  const url = await serviceUrl(s, serviceId);
+  if (url) await waitForSite(url, options, onStage);
+  onStage("live", url ? `The backend is live at ${url}` : "The backend is live.");
+
+  return { serviceId, url, status: "live", sharedService, note };
+}
+
+/** Sets environment variables on an existing service and deploys it again. */
+export async function updateEnvAndRedeploy(
+  serviceId: string,
+  envVars: Record<string, string>,
+  onStage: OnStage = () => {},
+  options: RenderOptions = {},
+): Promise<RenderResult> {
+  const s = settings(options);
+
+  await replaceEnvVars(s, serviceId, envVars);
+  onStage("building", "Updating the backend with the new settings.");
+  await triggerDeploy(s, serviceId);
+
+  const watched = await watchDeploy(s, serviceId, onStage, "building");
+  const url = await serviceUrl(s, serviceId);
+
+  if (watched.status === "failed") {
+    const logs = await fetchRecentLogs(serviceId, options);
+    onStage("failed", "The backend didn't restart with the new settings.");
+    return { serviceId, url, status: "failed", sharedService: false, logs, failureStatus: watched.failureStatus };
+  }
+
+  onStage("live", "The backend restarted with the new settings.");
+  return { serviceId, url, status: "live", sharedService: false };
+}
+
+/** Deletes a service. Refuses to delete the shared fallback service. */
+export async function deleteService(serviceId: string, options: RenderOptions = {}): Promise<void> {
+  const s = settings(options);
+  if (serviceId && serviceId === s.fallbackServiceId) {
+    throw new Error("That is the shared demo service, so it is never deleted.");
+  }
+  if (!/^srv-[A-Za-z0-9]+$/.test(serviceId)) {
+    throw new Error(`"${serviceId}" isn't a Render service id, so we won't send it.`);
+  }
+
+  const result = await request(s, `/services/${encodeURIComponent(serviceId)}`, { method: "DELETE" });
+  if (!result.ok && result.status !== 404) fail(result, `deleting ${serviceId}`);
+}
+
+/** Every service we created, so a test run can be cleaned up. */
+export async function listServices(options: RenderOptions = {}): Promise<{ id: string; name: string; createdAt: string }[]> {
+  const s = settings(options);
+  const result = await request(s, "/services?limit=100");
+  if (!result.ok) fail(result, "listing the services");
+
+  const rows: any[] = Array.isArray(result.body) ? result.body : [];
+  return rows
+    .map((row) => row?.service)
+    .filter(Boolean)
+    .map((service) => ({ id: String(service.id ?? ""), name: String(service.name ?? ""), createdAt: String(service.createdAt ?? "") }));
+}

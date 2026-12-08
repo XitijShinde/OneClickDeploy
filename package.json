@@ -10,7 +10,10 @@
     "test": "npm test -w server",
     "typecheck": "npm run typecheck -w server && npm run typecheck -w client",
     "analyze": "npm run analyze -w server --",
-    "build": "npm run build -w client"
+    "build": "npm run build -w client",
+    "push-test": "npm run push-test -w server --",
+    "render-test": "npm run render-test -w server --",
+    "cleanup-deploys": "npm run cleanup-deploys -w server --"
   },
   "devDependencies": {
     "concurrently": "^10.0.6"

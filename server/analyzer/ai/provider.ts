@@ -28,9 +28,22 @@ export type AiChat = {
   answerTool(text: string, options: AskOptions): Promise<AiReply>;
 };
 
+// A plain-text answer that arrives in pieces.
+export type AiTextRequest = {
+  system: string;
+  prompt: string;
+  maxOutputTokens: number;
+  thinkingBudget?: number;
+  signal?: AbortSignal;
+};
+
+export type AiTextResult = { text: string; inputTokens: number; outputTokens: number };
+
 export type AiProvider = {
-  name: string; // For example "gemini:gemini-2.5-flash".
+  name: string; // For example "gemini:gemini-3.5-flash-lite".
   startChat(system: string, tools: ToolSpec[]): AiChat;
+  // onDelta is called with each piece of text as it arrives.
+  streamText(request: AiTextRequest, onDelta: (text: string) => void): Promise<AiTextResult>;
 };
 
 export function jsonSchemaOf(schema: z.ZodType): Record<string, unknown> {

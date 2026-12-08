@@ -22,7 +22,12 @@ function stubProvider(toolCalls: ({ name: string; input: unknown } | null)[]) {
     index += 1;
     return Promise.resolve({ toolCall, inputTokens: 700, outputTokens: 400 });
   };
-  const provider: AiProvider = { name: "stub:test", startChat: () => ({ ask: reply, answerTool: reply }) };
+  const provider: AiProvider = {
+    name: "stub:test",
+    startChat: () => ({ ask: reply, answerTool: reply }),
+    // This stub is only used for the tool-calling path.
+    streamText: async () => ({ text: "", inputTokens: 0, outputTokens: 0 }),
+  };
   return { provider, asked };
 }
 

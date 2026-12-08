@@ -4,11 +4,17 @@ import { explainWithAi } from "./ai/explain.js";
 import { askAi } from "./ai/recommend.js";
 import { collectEvidence } from "./evidence.js";
 import { explainWithRules } from "./explain.js";
+import { CHECKS, countBySeverity, runReadiness } from "./readiness/index.js";
 import { buildPlan, decideWithRules } from "./rules.js";
 import { scanProject } from "./scan.js";
 
 export type AiMode = "auto" | "always";
 export type ExplainMode = "rules" | "ai";
+
+// Progress for the live stream. The pipeline doesn't know or care who listens.
+export type AnalyzeStage = "scan" | "detect" | "readiness";
+export type AnalyzeStep = { stage: AnalyzeStage; status: "running" | "done"; detail?: string };
+export type OnStep = (step: AnalyzeStep) => void;
 
 export type AnalyzeOptions = {
   projectDir: string;
@@ -19,7 +25,18 @@ export type AnalyzeOptions = {
   provider?: AiProvider | null;
   createMessage?: CreateMessage | null; // Anthropic-only shortcut, used by the tests.
   model?: string;
+  aiRoundLimit?: number; // Caps the rounds of the recommendation call.
+  onStep?: OnStep; // Called as each stage starts and finishes.
 };
+
+// What the rules worked out, in one short line for the live steps.
+function detectedParts(evidence: ReturnType<typeof collectEvidence>): string {
+  const parts = [
+    ...evidence.apps.map((app) => `${app.framework} ${app.role}`),
+    evidence.database && evidence.database !== "unknown" ? `${evidence.database} database` : "",
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(", ") : "No deployable app found by the rules";
+}
 
 function chooseProvider(options: AnalyzeOptions): AiProvider | null {
   if (options.provider !== undefined) return options.provider;
@@ -30,9 +47,29 @@ function chooseProvider(options: AnalyzeOptions): AiProvider | null {
 }
 
 export async function analyzeProject(options: AnalyzeOptions): Promise<Plan> {
+  return (await analyzeProjectInDetail(options)).plan;
+}
+
+// Same work, but it also hands back the scan and the evidence it already built,
+// so a caller such as the streaming route doesn't have to read the project again.
+export type AnalyzeDetail = {
+  plan: Plan;
+  scan: ReturnType<typeof scanProject>;
+  evidence: ReturnType<typeof collectEvidence>;
+};
+
+export async function analyzeProjectInDetail(options: AnalyzeOptions): Promise<AnalyzeDetail> {
+  const step: OnStep = options.onStep ?? (() => {});
+
+  step({ stage: "scan", status: "running" });
   const scan = scanProject(options.projectDir);
+  step({ stage: "scan", status: "done", detail: `Found ${scan.files.length} files` });
+
+  step({ stage: "detect", status: "running" });
   const evidence = collectEvidence(scan, options.projectName);
   const rules = decideWithRules(evidence, scan.files.length);
+  step({ stage: "detect", status: "done", detail: detectedParts(evidence) });
+
   const withheld = options.withheldSecretFiles ?? [];
   const provider = chooseProvider(options);
 
@@ -57,7 +94,7 @@ export async function analyzeProject(options: AnalyzeOptions): Promise<Plan> {
       if (rules.unclear) decision.warnings.push("AI analysis isn't configured, so this project needs manual review.");
     } else {
       try {
-        const result = await askAi(scan, evidence, provider);
+        const result = await askAi(scan, evidence, provider, options.aiRoundLimit);
         source = "rules+ai";
         calls += result.calls;
         inputTokens += result.inputTokens;
@@ -84,6 +121,16 @@ export async function analyzeProject(options: AnalyzeOptions): Promise<Plan> {
     }
   }
 
+  // Deploy readiness: deterministic checks over the uploaded code, no tokens.
+  step({ stage: "readiness", status: "running" });
+  const readiness = runReadiness(scan, evidence);
+  const counts = countBySeverity(readiness.findings);
+  step({
+    stage: "readiness",
+    status: "done",
+    detail: `Ran ${CHECKS.length} checks: ${counts.blockers} blocker${counts.blockers === 1 ? "" : "s"}, ${counts.warnings} warning${counts.warnings === 1 ? "" : "s"}`,
+  });
+
   // Every upload gets the rules explanation, which costs no tokens.
   const rulesExplanation = explainWithRules({
     evidence,
@@ -99,6 +146,7 @@ export async function analyzeProject(options: AnalyzeOptions): Promise<Plan> {
           ...decision,
           alternatives: rules.alternatives,
           explanation,
+          readiness,
           analysis: {
             source,
             claudeCalls: calls,
@@ -115,7 +163,7 @@ export async function analyzeProject(options: AnalyzeOptions): Promise<Plan> {
     );
 
   const plan = toPlan(rulesExplanation.explanation);
-  if (options.explain !== "ai" || !provider) return plan;
+  if (options.explain !== "ai" || !provider) return { plan, scan, evidence };
 
   try {
     const result = await explainWithAi(scan, evidence, plan, rulesExplanation, provider);
@@ -124,9 +172,9 @@ export async function analyzeProject(options: AnalyzeOptions): Promise<Plan> {
     inputTokens += result.inputTokens;
     outputTokens += result.outputTokens;
     // If the AI explanation fails any check, the rules explanation stands.
-    return toPlan(result.explanation ?? rulesExplanation.explanation);
+    return { plan: toPlan(result.explanation ?? rulesExplanation.explanation), scan, evidence };
   } catch (error) {
     console.error("AI explanation failed:", error instanceof Error ? error.message : "unknown error");
-    return plan;
+    return { plan, scan, evidence };
   }
 }

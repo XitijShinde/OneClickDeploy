@@ -71,17 +71,28 @@ ${JSON.stringify({
 Summarize this project and choose where to deploy it. Call ${SUBMIT_TOOL}, or call ${REQUEST_TOOL} only if you need specific files.`;
 }
 
-export async function askAi(scan: ScanResult, evidence: Evidence, provider: AiProvider): Promise<AiRecommendation> {
+export async function askAi(
+  scan: ScanResult,
+  evidence: Evidence,
+  provider: AiProvider,
+  roundLimit: number = LIMITS.aiRounds,
+): Promise<AiRecommendation> {
   const result: AiRecommendation = { submission: null, problems: [], calls: 0, inputTokens: 0, outputTokens: 0 };
+  const rounds = Math.max(1, Math.min(roundLimit, LIMITS.aiRounds));
   const budget = new CodeBudget();
   const sent = new Set<string>();
   const chat = provider.startChat(SYSTEM_PROMPT, [SUBMIT, REQUEST]);
 
   // The deployment choice is short and rules-backed, so no thinking budget here.
   const options = { maxOutputTokens: LIMITS.maxOutputTokens, thinkingBudget: 0 };
-  let reply = await chat.ask(firstPrompt(scan, evidence, budget, sent), options);
+  // With only one round there is no chance to answer a file request, so the
+  // answer is required straight away.
+  let reply = await chat.ask(firstPrompt(scan, evidence, budget, sent), {
+    ...options,
+    ...(rounds === 1 ? { forceTool: SUBMIT_TOOL } : {}),
+  });
 
-  for (let round = 1; round <= LIMITS.aiRounds; round += 1) {
+  for (let round = 1; round <= rounds; round += 1) {
     result.calls += 1;
     result.inputTokens += reply.inputTokens;
     result.outputTokens += reply.outputTokens;
@@ -106,7 +117,7 @@ export async function askAi(scan: ScanResult, evidence: Evidence, provider: AiPr
       return result;
     }
 
-    if (round === LIMITS.aiRounds) break;
+    if (round === rounds) break;
 
     const request = RequestSchema.safeParse(reply.toolCall.input);
     const files = request.success ? readFiles(scan, request.data.paths, budget, sent) : {};
