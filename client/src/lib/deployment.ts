@@ -24,6 +24,9 @@ export type ServiceDeploy = {
   waking: boolean;
   url?: string;
   logs: LogLine[];
+  // When each friendly step began, by this browser's clock. Empty for steps
+  // replayed from a saved record, because their real times aren't stored.
+  stageTimes: Partial<Record<FriendlyStageName, number>>;
   diagnosis?: Diagnosis;
   summary?: DeploySummary;
 };
@@ -31,18 +34,19 @@ export type ServiceDeploy = {
 export type DeploymentState = {
   phase: "idle" | "starting" | "running" | "live" | "failed";
   deploymentId: string | null;
+  projectName: string | null;
   startedAt: number | null;
   finishedAt: number | null;
   services: ServiceDeploy[];
   error: string | null;
 };
 
-const EMPTY: DeploymentState = { phase: "idle", deploymentId: null, startedAt: null, finishedAt: null, services: [], error: null };
+const EMPTY: DeploymentState = { phase: "idle", deploymentId: null, projectName: null, startedAt: null, finishedAt: null, services: [], error: null };
 const MAX_LOG_LINES = 2_000;
 const URL_PARAM = "deployment";
 
 function newService(role: ServiceDeploy["role"], platform: ServiceDeploy["platform"]): ServiceDeploy {
-  return { role, platform, status: "running", stage: null, message: "", detail: "", waking: false, logs: [] };
+  return { role, platform, status: "running", stage: null, message: "", detail: "", waking: false, logs: [], stageTimes: {} };
 }
 
 /** Applies a change to one service, creating it the first time it is mentioned. */
@@ -102,13 +106,16 @@ export function useDeployment(projectId: string | null) {
 
   /** Opens the stream for a deployment. Everything saved so far is replayed first. */
   const listen = useCallback(
-    (deploymentId: string, record: Pick<Deployment, "startedAt" | "finishedAt">) => {
+    (deploymentId: string, record: Pick<Deployment, "startedAt" | "finishedAt"> & { projectName?: string }, replaying = false) => {
       closeStream();
+      // The saved part of a record arrives in one burst right after connecting.
+      const replayUntil = replaying ? Date.now() + 1_500 : 0;
       finishedRef.current = false;
       setState({
         ...EMPTY,
         phase: "running",
         deploymentId,
+        projectName: record.projectName ?? null,
         startedAt: Date.parse(record.startedAt),
         finishedAt: record.finishedAt ? Date.parse(record.finishedAt) : null,
       });
@@ -131,7 +138,14 @@ export function useDeployment(projectId: string | null) {
       source.addEventListener("stage", (message) => {
         const stage = parse<FriendlyStage>(message);
         setState((current) => {
-          return updateService(current, stage.service, platformOf(current, stage.service), () => ({ stage: stage.stage, message: stage.message }));
+          return updateService(current, stage.service, platformOf(current, stage.service), (service) => ({
+            stage: stage.stage,
+            message: stage.message,
+            stageTimes:
+              Date.now() < replayUntil || service.stageTimes[stage.stage]
+                ? service.stageTimes
+                : { ...service.stageTimes, [stage.stage]: Date.now() },
+          }));
         });
       });
 
@@ -192,7 +206,7 @@ export function useDeployment(projectId: string | null) {
       try {
         const response = await fetch(`/api/deployments/${encodeURIComponent(deploymentId)}`);
         if (!response.ok) throw new Error("not found");
-        listen(deploymentId, (await response.json()) as Deployment);
+        listen(deploymentId, (await response.json()) as Deployment, true);
       } catch {
         setUrlDeployment(null);
         setState(EMPTY);

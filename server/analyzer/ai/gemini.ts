@@ -79,7 +79,7 @@ export function defaultStreamGenerateContent(): StreamGenerateContent | null {
     const decoder = new TextDecoder();
     let buffer = "";
     for await (const piece of response.body as unknown as AsyncIterable<Uint8Array>) {
-      buffer += decoder.decode(piece, { stream: true });
+      buffer = (buffer + decoder.decode(piece, { stream: true })).replace(/\r\n/g, "\n");
       const blocks = buffer.split("\n\n");
       buffer = blocks.pop() ?? "";
       for (const block of blocks) {
@@ -183,6 +183,7 @@ export function toGeminiSchema(schema: unknown): Record<string, unknown> {
 // Gemini 2.5 Pro can't turn thinking off, so a zero budget only goes to other models.
 function thinkingConfig(model: string, budget: number | undefined) {
   if (budget === undefined) return {};
+  if (/gemini-3/.test(model)) return { thinkingConfig: { thinkingLevel: budget === 0 ? "minimal" : "low" } };
   if (budget === 0 && model.includes("pro")) return {};
   return { thinkingConfig: { thinkingBudget: budget } };
 }

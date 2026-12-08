@@ -40,7 +40,7 @@ export type AiTextRequest = {
 export type AiTextResult = { text: string; inputTokens: number; outputTokens: number };
 
 export type AiProvider = {
-  name: string; // For example "gemini:gemini-2.5-flash".
+  name: string; // For example "gemini:gemini-3.5-flash-lite".
   startChat(system: string, tools: ToolSpec[]): AiChat;
   // onDelta is called with each piece of text as it arrives.
   streamText(request: AiTextRequest, onDelta: (text: string) => void): Promise<AiTextResult>;

@@ -11,7 +11,7 @@ import { countBySeverity } from "./readiness/index.js";
 import { addMissingSummary, streamAnalysis, type StreamEvent, type SummaryOptions } from "./stream.js";
 
 // Bumped whenever a saved plan would look different, so old ones are redone.
-const ANALYZER_VERSION = "4";
+const ANALYZER_VERSION = "5";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 type ProjectMeta = { hash: string; name: string; withheldSecretFiles: string[]; fileCount?: number };

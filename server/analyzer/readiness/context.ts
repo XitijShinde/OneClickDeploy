@@ -2,7 +2,7 @@ import { builtinModules } from "node:module";
 import path from "node:path";
 import { parse } from "@babel/parser";
 import { LIMITS } from "../config.js";
-import type { Evidence } from "../evidence.js";
+import { envTemplateNames, type Evidence } from "../evidence.js";
 import { readCapped, type ScanResult } from "../scan.js";
 import type { EnvRef, ImportRef, PackageInfo, ReadinessContext, SourceFile } from "./types.js";
 
@@ -10,7 +10,7 @@ import type { EnvRef, ImportRef, PackageInfo, ReadinessContext, SourceFile } fro
 // project or re-detects a framework: that work already happened.
 
 const PARSED_FILE = /\.(js|jsx|ts|tsx|mjs|cjs)$/;
-const READ_FILE = /\.(js|jsx|ts|tsx|mjs|cjs|json|html|css|ya?ml|toml|py|cfg|ini)$|(^|\/)\.env\.(example|sample|template)$|(^|\/)requirements[\w.-]*\.txt$/;
+const READ_FILE = /\.(js|jsx|ts|tsx|mjs|cjs|vue|svelte|json|html|css|ya?ml|toml|py|cfg|ini)$|(^|\/)\.env\.(example|sample|template)$|(^|\/)requirements[\w.-]*\.txt$/;
 
 export const NODE_BUILTINS = new Set([...builtinModules, ...builtinModules.map((name) => `node:${name}`)]);
 
@@ -164,13 +164,7 @@ export function buildReadinessContext(scan: ScanResult, evidence: Evidence): Rea
     envRefs.push(...collectEnvRefs(source));
   }
 
-  const template = scan.files.find((file) => /(^|\/)\.env\.(example|sample|template)$/.test(file.path));
-  const envExample = template
-    ? new Set(
-        [...readCapped(scan.root, template.path, 32 * 1024).matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)]
-          .map((match) => match[1]),
-      )
-    : null;
+  const envExample = envTemplateNames(scan);
 
   return {
     scan,

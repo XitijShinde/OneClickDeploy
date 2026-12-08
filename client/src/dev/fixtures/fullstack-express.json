@@ -1,0 +1,247 @@
+{
+  "projectName": "fullstack-express",
+  "projectType": "fullstack",
+  "summary": "fullstack-express has a React (Vite) frontend in client/, an Express backend in server/ and a Postgres database. Scanned 6 project files. Recommended: Vercel, Render, Neon.",
+  "platform": "vercel",
+  "rootDirectory": "client",
+  "installCommand": "npm install",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "startCommand": null,
+  "services": [
+    {
+      "role": "frontend",
+      "platform": "vercel",
+      "rootDirectory": "client",
+      "installCommand": "npm install",
+      "buildCommand": "npm run build",
+      "outputDirectory": "dist",
+      "startCommand": null,
+      "runtime": "node"
+    },
+    {
+      "role": "backend",
+      "platform": "render",
+      "rootDirectory": "server",
+      "installCommand": "npm install",
+      "buildCommand": null,
+      "outputDirectory": null,
+      "startCommand": "npm start",
+      "runtime": "node"
+    },
+    {
+      "role": "database",
+      "platform": "neon",
+      "rootDirectory": ".",
+      "installCommand": null,
+      "buildCommand": null,
+      "outputDirectory": null,
+      "startCommand": null
+    }
+  ],
+  "databaseType": "postgres",
+  "requiredEnvVars": [
+    "DATABASE_URL",
+    "JWT_SECRET"
+  ],
+  "recommendation": {
+    "reasons": [
+      "Vercel is a direct fit for a frontend that builds to static files.",
+      "Render fits a long-running Express server.",
+      "Neon can create the Postgres database and return its connection URL."
+    ],
+    "alternatives": [
+      {
+        "platform": "render",
+        "why": "Render static sites would also work, but Vercel needs less setup here."
+      }
+    ]
+  },
+  "confidence": "high",
+  "evidence": [
+    "Found \"vite\" and \"react\" in client/package.json.",
+    "Found \"express\" in server/package.json.",
+    "Found \"pg\" in server.",
+    "Scanned 6 files."
+  ],
+  "warnings": [],
+  "supported": true,
+  "needsReview": false,
+  "enabledPlatforms": [
+    "vercel",
+    "render",
+    "neon"
+  ],
+  "explanation": {
+    "stack": [
+      {
+        "category": "Frontend",
+        "items": [
+          "React (Vite)"
+        ]
+      },
+      {
+        "category": "Backend",
+        "items": [
+          "Express"
+        ]
+      },
+      {
+        "category": "Database",
+        "items": [
+          "Postgres"
+        ]
+      },
+      {
+        "category": "Language",
+        "items": [
+          "JavaScript"
+        ]
+      },
+      {
+        "category": "Tooling",
+        "items": [
+          "npm"
+        ]
+      }
+    ],
+    "folders": [
+      {
+        "path": "client",
+        "purpose": "The frontend code."
+      },
+      {
+        "path": "server",
+        "purpose": "The backend code."
+      }
+    ],
+    "files": [
+      {
+        "path": "client/package.json",
+        "purpose": "Lists the dependencies and the npm scripts."
+      },
+      {
+        "path": "server/package.json",
+        "purpose": "Lists the dependencies and the npm scripts."
+      },
+      {
+        "path": ".env.example",
+        "purpose": "The environment variable names, without their values."
+      },
+      {
+        "path": "server/index.js",
+        "purpose": "Server entry file that listens for requests."
+      },
+      {
+        "path": "README.md",
+        "purpose": "Notes written by the project author."
+      },
+      {
+        "path": "client/index.html",
+        "purpose": "The page the browser loads first."
+      }
+    ],
+    "reasoning": [
+      {
+        "title": "Read every file in the upload",
+        "detail": "Listed 6 files. node_modules, build output, and secret files such as .env were left out, so nothing private was read.",
+        "files": [
+          "client/package.json",
+          "client/index.html",
+          "server/package.json"
+        ]
+      },
+      {
+        "title": "Identified React (Vite) as the frontend in client/",
+        "detail": "Found \"vite\" and \"react\" in client/package.json. It installs with \"npm install\", builds with \"npm run build\", outputs to dist.",
+        "files": [
+          "client/package.json",
+          "client/index.html"
+        ]
+      },
+      {
+        "title": "Identified Express as the backend in server/",
+        "detail": "Found \"express\" in server/package.json. It installs with \"npm install\", starts with \"npm start\".",
+        "files": [
+          "server/package.json"
+        ]
+      },
+      {
+        "title": "Chose Vercel for the frontend",
+        "detail": "Vercel builds the project and then serves the finished files from its network, which is what a frontend needs.",
+        "files": [
+          "client/package.json",
+          "client/index.html"
+        ]
+      },
+      {
+        "title": "Chose Render for the backend",
+        "detail": "Render keeps a process running and restarts it if it stops, which an Express server needs.",
+        "files": [
+          "server/package.json"
+        ]
+      },
+      {
+        "title": "Found a Postgres database",
+        "detail": "Found \"pg\" in server. Neon can create this database and hand back a connection URL for the backend.",
+        "files": [
+          "server/package.json"
+        ]
+      },
+      {
+        "title": "Collected 2 environment variables",
+        "detail": "The code reads DATABASE_URL, JWT_SECRET. The deploy fails or the app misbehaves if these aren't set on the host.",
+        "files": [
+          ".env.example"
+        ]
+      },
+      {
+        "title": "Checked what breaks after deploying",
+        "detail": "No localhost URLs, local-file databases, or missing commands were found.",
+        "files": []
+      }
+    ],
+    "deploymentSteps": [
+      {
+        "title": "Create the Postgres database on Neon",
+        "detail": "Do this first. Neon returns a connection URL, and the backend needs it as DATABASE_URL before it can start."
+      },
+      {
+        "title": "Deploy the backend on Render from server/",
+        "detail": "Use install: npm install, start: npm start. Set DATABASE_URL, JWT_SECRET here, and copy the live URL when it finishes."
+      },
+      {
+        "title": "Deploy the frontend on Vercel from client/",
+        "detail": "Use install: npm install, build: npm run build, output: dist. Set the API URL variable to the backend's live URL, not localhost."
+      },
+      {
+        "title": "Open the live URL and check it really works",
+        "detail": "Load the page and make one request that reaches the backend. A successful build doesn't prove the site works."
+      }
+    ],
+    "rejected": [
+      {
+        "option": "Render",
+        "why": "Render static sites would also work, but Vercel needs less setup here."
+      },
+      {
+        "option": "Vercel for the backend",
+        "why": "Vercel runs short-lived functions, so a server that must stay running doesn't fit."
+      }
+    ],
+    "risks": [],
+    "source": "rules"
+  },
+  "readiness": {
+    "verdict": "ready",
+    "score": 100,
+    "findings": []
+  },
+  "analysis": {
+    "source": "rules",
+    "claudeCalls": 0,
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "cached": false
+  }
+}

@@ -255,6 +255,21 @@ export function apiUrlVarName(names: Iterable<string>): string | null {
   return candidates.sort((a, b) => a.length - b.length)[0] ?? null;
 }
 
+// Every variable named in any .env.example, .env.sample or .env.template, so a
+// project with one per folder (client/ and server/) is read in full.
+// Returns null when the project has no template at all.
+export function envTemplateNames(scan: ScanResult): Set<string> | null {
+  const templates = scan.files.filter((f) => /(^|\/)\.env\.(example|sample|template)$/.test(f.path));
+  if (templates.length === 0) return null;
+  const names = new Set<string>();
+  for (const template of templates) {
+    for (const match of readCapped(scan.root, template.path, 32 * 1024).matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)) {
+      names.add(match[1]);
+    }
+  }
+  return names;
+}
+
 function scanSource(scan: ScanResult, evidence: Evidence) {
   const envVars = new Set<string>();
   const localhostFiles: string[] = [];
@@ -262,12 +277,7 @@ function scanSource(scan: ScanResult, evidence: Evidence) {
   const frontendDirs = frontends.map((app) => app.dir);
   const varsByApp = new Map<string, Set<string>>(frontends.map((app) => [app.dir, new Set<string>()]));
 
-  const template = scan.files.find((f) => /(^|\/)\.env\.(example|sample|template)$/.test(f.path));
-  if (template) {
-    for (const match of readCapped(scan.root, template.path, 32 * 1024).matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)) {
-      envVars.add(match[1]);
-    }
-  }
+  for (const name of envTemplateNames(scan) ?? []) envVars.add(name);
 
   const sources = scan.files.filter((f) => SOURCE_FILE.test(f.path) && !/(^|\/)(tests?|__tests__)\//.test(f.path) && !/\.(test|spec)\./.test(f.path));
   for (const file of sources.slice(0, MAX_SOURCE_FILES)) {

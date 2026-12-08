@@ -1,52 +1,178 @@
 @import "tailwindcss";
 
+/* Every colour, font and radius lives here. Components only use these names,
+   so changing --color-accent changes the accent everywhere. */
+/* Screens fit the window with no page scroll when it is big enough; on a
+   short or narrow window the page scrolls instead of cutting things off. */
+@custom-variant fit (@media (min-width: 1024px) and (min-height: 760px));
+
 @theme {
-  --color-page: #e8eef3;
-  --color-sheet: #f8fafb;
-  --color-ink: #13243a;
-  --color-muted: #4e6074;
-  --color-route: #1f3fb8;
-  --color-route-soft: #d8e0fa;
-  --color-line: #b7c4d1;
-  --color-good: #11694a;
-  --color-good-soft: #d5efe4;
-  --color-caution: #7a4b00;
-  --color-caution-soft: #fbe9c4;
-  --color-bad: #9f2231;
-  --color-bad-soft: #fadcdf;
-  --font-display: "Bricolage Grotesque Variable", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-*: initial;
+  --color-bg: #0c0c0b;
+  --color-surface-1: #141412;
+  --color-surface-2: #1b1b18;
+  --color-line: #2a2925;
+  --color-line-strong: #3a3935;
+  --color-text: #ece9e1;
+  --color-muted: #8e8b81;
+  --color-dim: #5f5d55;
+  --color-accent: #c9f26b;
+  --color-ink: #0c0c0b;
+  --color-ok-tint: rgb(201 242 107 / 0.12);
+  --color-plus: #d4f58c;
+  --color-warn: #e8b04a;
+  --color-warn-text: #edbe6a;
+  --color-warn-bg: rgb(232 176 74 / 0.1);
+  --color-warn-line: rgb(232 176 74 / 0.3);
+  --color-bad: #ff7b6b;
+  --color-bad-text: #ff9a8c;
+  --color-bad-bg: rgb(255 123 107 / 0.14);
+  --color-bad-line: rgb(255 123 107 / 0.35);
+  --color-bad-ring: #e5533f;
+  /* Text on the inverted (off-white) cards. */
+  --color-ink-muted: #55534c;
+  --color-ink-line: #cfcbc0;
+
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+  --font-serif: "Instrument Serif", ui-serif, Georgia, serif;
+
+  --radius-card: 22px;
+  --radius-row: 14px;
+  --radius-code: 12px;
+
+  --animate-orbit: orbit 2.4s linear infinite;
+  --animate-orbit-reverse: orbit 6s linear infinite reverse;
+  --animate-breathe: breathe 3.2s ease-in-out infinite;
+  --animate-rise: rise 0.5s ease-out both;
+  --animate-screen: rise 0.2s ease-out both;
+  --animate-blink: blink 1s steps(1) infinite;
+  --animate-pulse-dot: pulse-dot 1.6s ease-in-out infinite;
+  --animate-flow: flow 1.2s linear infinite;
+  --animate-floaty: floaty 6s ease-in-out infinite;
+  --animate-shimmer: shimmer 2.4s linear infinite;
+  --animate-spin: spin 0.9s linear infinite;
+}
+
+html,
+body,
+#root {
+  height: 100%;
 }
 
 body {
-  background: var(--color-page);
-  color: var(--color-ink);
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-text);
   font-family: var(--font-sans);
-  line-height: 1.55;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
   overflow-wrap: anywhere;
 }
 
+/* Film grain over everything, so flat colour doesn't look generated. */
+#root::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  pointer-events: none;
+  opacity: 0.06;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+
 :focus-visible {
-  outline: 3px solid var(--color-route);
+  outline: 2px solid var(--color-accent);
   outline-offset: 3px;
 }
 
-.route-line {
-  background-image: linear-gradient(to right, var(--color-route) 55%, transparent 0);
-  background-size: 12px 2px;
-  background-repeat: repeat-x;
-  background-position: center;
+::selection {
+  background: var(--color-accent);
+  color: var(--color-ink);
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .route-line.is-moving {
-    animation: route-move 700ms linear infinite;
-  }
+/* The one gradient allowed: the moving highlight on "Reading your code…". */
+.shimmer-text {
+  background: linear-gradient(90deg, var(--color-text) 0%, var(--color-text) 40%, var(--color-accent) 50%, var(--color-text) 60%, var(--color-text) 100%);
+  background-size: 200% 100%;
+  background-clip: text;
+  color: transparent;
+  animation: var(--animate-shimmer);
+}
 
-  @keyframes route-move {
-    to {
-      background-position-x: 12px;
-    }
+/* Thin scrollbars that match the dark surfaces. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+@keyframes orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes breathe {
+  0%,
+  100% {
+    border-radius: 28px 34px 30px 26px;
+    transform: scale(1);
+  }
+  50% {
+    border-radius: 38px 24px 36px 30px;
+    transform: scale(1.08);
+  }
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
+@keyframes pulse-dot {
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes flow {
+  to {
+    stroke-dashoffset: -16;
+  }
+}
+@keyframes floaty {
+  50% {
+    transform: translateY(-8px);
+  }
+}
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+@keyframes ring-fill {
+  from {
+    stroke-dashoffset: var(--ring-length);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
   }
 }
