@@ -1,0 +1,180 @@
+{
+  "projectName": "broken-localhost",
+  "projectType": "react-vite",
+  "summary": "broken-localhost has a React (Vite) frontend. Scanned 5 project files. Recommended: Vercel.",
+  "platform": "vercel",
+  "rootDirectory": ".",
+  "installCommand": "npm install",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "startCommand": null,
+  "services": [
+    {
+      "role": "frontend",
+      "platform": "vercel",
+      "rootDirectory": ".",
+      "installCommand": "npm install",
+      "buildCommand": "npm run build",
+      "outputDirectory": "dist",
+      "startCommand": null,
+      "runtime": "node"
+    }
+  ],
+  "databaseType": null,
+  "requiredEnvVars": [],
+  "recommendation": {
+    "reasons": [
+      "Vercel is a direct fit for a frontend that builds to static files."
+    ],
+    "alternatives": [
+      {
+        "platform": "render",
+        "why": "Render static sites would also work, but Vercel needs less setup here."
+      }
+    ]
+  },
+  "confidence": "high",
+  "evidence": [
+    "Found \"vite\" and \"react\" in package.json.",
+    "Scanned 5 files."
+  ],
+  "warnings": [
+    "The frontend calls localhost, which won't work once deployed. Check src/api.js, vite.config.js."
+  ],
+  "supported": true,
+  "needsReview": false,
+  "enabledPlatforms": [
+    "vercel",
+    "render",
+    "neon"
+  ],
+  "explanation": {
+    "stack": [
+      {
+        "category": "Frontend",
+        "items": [
+          "React (Vite)"
+        ]
+      },
+      {
+        "category": "Language",
+        "items": [
+          "JavaScript"
+        ]
+      },
+      {
+        "category": "Tooling",
+        "items": [
+          "npm"
+        ]
+      }
+    ],
+    "folders": [
+      {
+        "path": "src",
+        "purpose": "The application source code."
+      }
+    ],
+    "files": [
+      {
+        "path": "package.json",
+        "purpose": "Lists the dependencies and the npm scripts."
+      },
+      {
+        "path": "vite.config.js",
+        "purpose": "Vite build settings, including the output folder."
+      },
+      {
+        "path": "index.html",
+        "purpose": "The page the browser loads first."
+      },
+      {
+        "path": "src/main.jsx",
+        "purpose": "Entry file that starts the frontend."
+      }
+    ],
+    "reasoning": [
+      {
+        "title": "Read every file in the upload",
+        "detail": "Listed 5 files. node_modules, build output, and secret files such as .env were left out, so nothing private was read.",
+        "files": [
+          "package.json",
+          "index.html",
+          "vite.config.js"
+        ]
+      },
+      {
+        "title": "Identified React (Vite) as the frontend in the project root",
+        "detail": "Found \"vite\" and \"react\" in package.json. It installs with \"npm install\", builds with \"npm run build\", outputs to dist.",
+        "files": [
+          "package.json",
+          "vite.config.js",
+          "index.html"
+        ]
+      },
+      {
+        "title": "Chose Vercel for the frontend",
+        "detail": "Vercel builds the project and then serves the finished files from its network, which is what a frontend needs.",
+        "files": [
+          "package.json",
+          "vite.config.js",
+          "index.html"
+        ]
+      },
+      {
+        "title": "Checked what breaks after deploying",
+        "detail": "Found a localhost URL, which stops working once the app is hosted.",
+        "files": [
+          "src/api.js",
+          "vite.config.js"
+        ]
+      }
+    ],
+    "deploymentSteps": [
+      {
+        "title": "Deploy the frontend on Vercel from the project root",
+        "detail": "Use install: npm install, build: npm run build, output: dist."
+      },
+      {
+        "title": "Open the live URL and check it really works",
+        "detail": "Load the page. A successful build doesn't prove the site works."
+      }
+    ],
+    "rejected": [
+      {
+        "option": "Render",
+        "why": "Render static sites would also work, but Vercel needs less setup here."
+      },
+      {
+        "option": "A managed database",
+        "why": "No database library was found, so there is nothing to create."
+      }
+    ],
+    "risks": [],
+    "source": "rules"
+  },
+  "readiness": {
+    "verdict": "not_ready",
+    "score": 75,
+    "findings": [
+      {
+        "checkId": "hardcoded-localhost",
+        "severity": "blocker",
+        "title": "Frontend code calls http://localhost:5000",
+        "file": "src/api.js",
+        "line": 3,
+        "evidence": "const response = await fetch(\"http://localhost:5000/api/items\");",
+        "fix": "Move the URL into an environment variable such as VITE_API_URL and set it to the deployed backend URL.",
+        "autoFixable": false,
+        "plainExplanation": "localhost means \"this computer\". In a visitor's browser that is their own computer, not your server, so this request fails after deployment."
+      }
+    ]
+  },
+  "analysis": {
+    "source": "rules",
+    "claudeCalls": 0,
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "cached": false
+  }
+}

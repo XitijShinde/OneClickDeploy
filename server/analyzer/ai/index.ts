@@ -9,7 +9,7 @@ export { anthropicProvider, defaultCreateMessage } from "./anthropic.js";
 export { geminiProvider, toGeminiSchema } from "./gemini.js";
 export { mockEnabled, mockProvider } from "./mock.js";
 
-const DEFAULT_MODELS = { gemini: "gemini-2.5-flash", anthropic: "claude-haiku-5-5" };
+const DEFAULT_MODELS = { gemini: "gemini-3.5-flash-lite", anthropic: "claude-haiku-5-5" };
 
 // Wraps a caller-supplied Anthropic client, so tests and scripts can inject one.
 export function anthropicProviderFrom(createMessage: CreateMessage, model?: string): AiProvider {

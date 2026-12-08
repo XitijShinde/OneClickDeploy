@@ -14,6 +14,9 @@ export type Phase = "idle" | "uploading" | "streaming" | "done" | "error";
 export type Analysis = {
   phase: Phase;
   fileName: string;
+  fileSize: number;
+  startedAt: number | null;
+  finishedAt: number | null;
   steps: Step[];
   summary: string; // Everything received so far, which grows as it arrives.
   summaryDone: boolean;
@@ -25,6 +28,9 @@ export type Analysis = {
 const EMPTY: Analysis = {
   phase: "idle",
   fileName: "",
+  fileSize: 0,
+  startedAt: null,
+  finishedAt: null,
   steps: [],
   summary: "",
   summaryDone: false,
@@ -42,14 +48,15 @@ function mergeStep(steps: Step[], next: Step): Step[] {
   return copy;
 }
 
-async function uploadZip(file: File): Promise<string> {
+async function uploadZip(file: File, signal: AbortSignal): Promise<string> {
   const form = new FormData();
   form.append("file", file);
 
   let response: Response;
   try {
-    response = await fetch("/api/projects/upload", { method: "POST", body: form });
-  } catch {
+    response = await fetch("/api/projects/upload", { method: "POST", body: form, signal });
+  } catch (error) {
+    if (signal.aborted) throw error;
     throw new Error(OFFLINE);
   }
 
@@ -62,6 +69,8 @@ export function useAnalysis() {
   const [analysis, setAnalysis] = useState<Analysis>(EMPTY);
   const sourceRef = useRef<EventSource | null>(null);
   const projectRef = useRef<string | null>(null);
+  // Cancel stops the upload request; the stream is stopped by closing it.
+  const uploadRef = useRef<AbortController | null>(null);
 
   const close = useCallback(() => {
     sourceRef.current?.close();
@@ -103,6 +112,7 @@ export function useAnalysis() {
         setAnalysis((current) => ({
           ...current,
           phase: "done",
+          finishedAt: Date.now(),
           plan: data.plan,
           readiness: data.plan.readiness ?? current.readiness,
           // A saved analysis may arrive with the text already written.
@@ -143,13 +153,17 @@ export function useAnalysis() {
         return;
       }
 
-      setAnalysis({ ...EMPTY, phase: "uploading", fileName: file.name });
+      const controller = new AbortController();
+      uploadRef.current?.abort();
+      uploadRef.current = controller;
+      setAnalysis({ ...EMPTY, phase: "uploading", fileName: file.name, fileSize: file.size, startedAt: Date.now() });
       try {
-        const projectId = await uploadZip(file);
+        const projectId = await uploadZip(file, controller.signal);
         projectRef.current = projectId;
         setAnalysis((current) => ({ ...current, phase: "streaming" }));
         listen(projectId);
       } catch (error) {
+        if (controller.signal.aborted) return;
         setAnalysis((current) => ({
           ...current,
           phase: "error",
@@ -167,11 +181,13 @@ export function useAnalysis() {
       setAnalysis(EMPTY);
       return;
     }
-    setAnalysis((current) => ({ ...EMPTY, fileName: current.fileName, phase: "streaming" }));
+    setAnalysis((current) => ({ ...EMPTY, fileName: current.fileName, fileSize: current.fileSize, startedAt: Date.now(), phase: "streaming" }));
     listen(projectId);
   }, [listen]);
 
   const reset = useCallback(() => {
+    uploadRef.current?.abort();
+    uploadRef.current = null;
     close();
     projectRef.current = null;
     setAnalysis(EMPTY);

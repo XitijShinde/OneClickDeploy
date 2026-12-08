@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { AiSubmissionSchema } from "../../../shared/plan.js";
 import { analyzeProject } from "../analyze.js";
+import { defaultStreamGenerateContent } from "./gemini.js";
 import { defaultProvider, geminiProvider, toGeminiSchema, type GenerateContent } from "./index.js";
 
 const projects = path.resolve(import.meta.dirname, "../../../test-projects");
@@ -125,8 +126,8 @@ describe("choosing the AI provider", () => {
   };
 
   it("uses Gemini by default", () => {
-    expect(withEnv({ GEMINI_API_KEY: "test-key" })).toBe("gemini:gemini-2.5-flash");
-    expect(withEnv({ GEMINI_API_KEY: "test-key", GEMINI_MODEL: "gemini-2.5-flash-lite" })).toBe("gemini:gemini-2.5-flash-lite");
+    expect(withEnv({ GEMINI_API_KEY: "test-key" })).toBe("gemini:gemini-3.5-flash-lite");
+    expect(withEnv({ GEMINI_API_KEY: "test-key", GEMINI_MODEL: "gemini-3.5-flash" })).toBe("gemini:gemini-3.5-flash");
   });
 
   it("uses Anthropic only when asked", () => {
@@ -137,5 +138,40 @@ describe("choosing the AI provider", () => {
     expect(withEnv({})).toBe(null);
     expect(withEnv({ LLM_PROVIDER: "anthropic" })).toBe(null);
     expect(withEnv({ LLM_PROVIDER: "openai", GEMINI_API_KEY: "test-key" })).toBe(null);
+  });
+});
+
+describe("newer Gemini models", () => {
+  it("sends a thinking level, not a budget, to a Gemini 3 model", async () => {
+    let sent: any;
+    const provider = geminiProvider(async (_model, body) => {
+      sent = body;
+      return { candidates: [{ content: { parts: [{ functionCall: { name: "answer", args: {} } }] } }] };
+    }, "gemini-3.5-flash-lite");
+
+    await provider.startChat("system", [{ name: "answer", description: "Answer", schema: z.object({}) }]).ask("hi", { maxOutputTokens: 100, forceTool: "answer", thinkingBudget: 0 });
+
+    expect(sent.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "minimal" });
+  });
+
+  it("reads a stream whose lines end in \\r\\n", async () => {
+    const chunk = (text: string) => `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] })}\r\n\r\n`;
+    const pieces = [chunk("Hello "), chunk("there")];
+    const body = (async function* () {
+      for (const piece of pieces) yield new TextEncoder().encode(piece);
+    })();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({ ok: true, body } as unknown as Response);
+    const savedKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = "test-key";
+
+    const chunks: string[] = [];
+    await defaultStreamGenerateContent()!("gemini-3.5-flash-lite", {}, (data: { candidates?: { content?: { parts?: { text?: string }[] } }[] }) => {
+      for (const part of data.candidates?.[0]?.content?.parts ?? []) if (part.text) chunks.push(part.text);
+    });
+
+    expect(chunks.join("")).toBe("Hello there");
+    fetchSpy.mockRestore();
+    if (savedKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = savedKey;
   });
 });

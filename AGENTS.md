@@ -66,7 +66,7 @@ The whole project is ours to change, `server/deploy/` included.
 - `server/deploy/integration.ts`: "Connect Vercel" sign-in routes (Rushikesh's)
 - `server/deploy/tokenStore.ts`, `crypto.ts`: encrypted Vercel tokens
 - `server/deploy/rateLimit.ts`, `cleanup.ts`: deploy limit and old-upload removal
-- `client/src/lib/vercel.ts`, `components/VercelStatus.tsx`: connection in the header
+- `client/src/lib/vercel.ts`, `components/VercelStatus.tsx`: Vercel connection pill
 - `server/deploy/records.ts`: one JSON record per deployment, for cleanup
 - `server/deploy/routes.ts`: `POST /projects/:id/deploy` and the SSE stream
 - `server/deploy/*.test.ts`: all deploy tests, against injected fake `fetch`
@@ -74,18 +74,16 @@ The whole project is ours to change, `server/deploy/` included.
 - `server/render-test-cli.ts`: `npm run render-test` does one real deploy
 - `server/cleanup-deploys-cli.ts`: `npm run cleanup-deploys` removes old ones
 - `client/src/lib/deployment.ts`: starts a deploy and follows its stream
-- `client/src/components/DeployView.tsx`: the deploy screen, one card per service
-- `client/src/components/DeployOutcome.tsx`: the failure card and the success card
-- `client/src/components/DeployLogs.tsx`: the "Show technical logs" panel
+- `client/src/lib/analysis.ts`: upload (cancellable), the EventSource, and the stream state
+- `client/src/lib/screen.ts`: the one state machine, upload → analyzing → results → deploying → live
+- `client/src/screens/`: the five screens
+- `client/src/components/ui/`: the design kit (buttons, chips, cards, stepper, rings, tabs...)
+- `client/src/index.css`: every design token; no hex anywhere else
+- `client/src/lib/samples.ts`, `zip.ts`: "Try one" samples zipped in the browser
+- `client/README-UI.md`: tokens, components, and how to change the accent
 - `RENDER_PLAN.md`: the Render-via-GitHub brief and its 5 build steps
 - `LEARNING.md`: plain-English notes on how each layer works
-- `server/analyzer/ai/summarize.ts`: the streamed beginner-friendly explanation
-- `server/analyzer/ai/enrich.ts`: one JSON call that only adds explanation text
-- `server/analyzer/ai/mock.ts`: `MOCK_AI=true` provider for offline demos
-- `server/analyzer/stream.ts`: event order, timeouts and the AI fallback
-- `client/src/App.tsx`: the page's phases (upload, live stream, results, error)
-- `client/src/lib/analysis.ts`: upload, the EventSource, and the stream state
-- `client/src/components/`: steps list, the three cards, buttons, detail sections
+- `client/src/App.tsx`: picks the screen
 
 ## Current progress
 
@@ -190,12 +188,33 @@ Done:
 - The page asks for the settings a project needs. Only public-prefixed names go
   to a frontend that has a backend, and typed values are hidden in logs
 - `test-projects/` is no longer gitignored, so every test fixture is committed
-- 247 passing tests, 1 skipped on Windows (symlinks)
+- **New website design** (dark, one lime accent, Geist fonts): five screens
+  from the redesign PDF, each fitting 1440x900 with no page scroll. Results has
+  a "ready" and a "needs fixes" look from the same plan; Deploy is disabled
+  while any blocker exists. Cancel on Analyzing stops the upload and stream.
+  "Try one" samples (Flask, React + Express, a broken one) are zipped in the
+  browser. Checked with screenshots of real saved deployments
+- The localhost check reads only shipped source files (no docs, tests,
+  package.json or env templates). `X || "http://localhost..."` and
+  `os.environ.get("X", "http://localhost...")` are warnings; only a bare
+  hardcoded URL is a blocker. Localhost in `.env.example` alone is an info
+  reminder that doesn't lower the score. Every `.env.example` in the project is
+  read, not just the first. Fixtures: `deploy-check` (ready, 100),
+  `notes-app` (still blocked), `localhost-fallback`, `localhost-docs-only`
+- Gemini default is now `gemini-3.5-flash-lite` (2.5 Flash is closed to new
+  keys). Gemini 3 models get `thinkingLevel` instead of `thinkingBudget`, and
+  the stream reader accepts `
+` line endings. Verified live: streamed
+  explanation and enrichment both work
+- 255 passing tests, 1 skipped on Windows (symlinks)
 
 Not done:
 - "Connect Vercel" sign-in has only been tested with mocks: it needs a Vercel
   integration's client ID, secret and slug
 - A failed Vercel build has not been tried against the real API
+- "Apply fixes" has no server endpoint; it only shows with `VITE_MOCK_UI=true`
+- Analysis doesn't report progress inside the checks step, so there is no "7 / 12"
+- GitHub link import on the upload screen is a disabled placeholder
 - No Neon database creation: `DATABASE_URL` has to be set by hand
 - No GitHub import, live-site verifier, or automatic repair
 - No login for the site itself. Deploys are rate limited and uploads removed
@@ -254,7 +273,7 @@ Not done:
   record. Additive only.
 - `shared/plan.ts` gained optional `enabledPlatforms`, stamped by `buildPlan`
   from `ENABLED_PLATFORMS`. Plans without it fall back to `plan.supported`.
-  The cache version is now 4, so plans saved before these fixes are redone.
+  The cache version is now 5, so plans saved before these fixes are redone.
 - Live steps come from rules, never AI, because they update on every line.
   The AI runs once per failed deploy, and never fixes the code itself: the user
   fixes it and uploads again.
@@ -268,6 +287,10 @@ Not done:
   server token (only with `ALLOW_DEV_VERCEL_TOKEN=true`).
 - Cleanup only deletes Vercel projects made with the server token, so a
   visitor's own sites are never touched.
+- The client lists the 13 readiness check names in `client/src/lib/checks.ts`
+  to show which passed. A new server check must be added there too.
+- Deploy step timings are stamped by the browser as events arrive, because the
+  record doesn't store them; after a refresh, replayed steps show no time.
 - The enrichment call may only **add** text. Severity, title and fix are copied
   from the rules, so the AI cannot remove or downgrade a blocker.
 - `shared/plan.ts` gained an optional `explanation` field, a `"rules+ai"`

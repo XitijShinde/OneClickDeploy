@@ -5,6 +5,31 @@ a demo. Newest layer first.
 
 ---
 
+## The new website design
+
+**Design tokens.** Every colour lives once, in `client/src/index.css`:
+`--color-accent: #c9f26b;`. A button never says `#c9f26b`; it says
+`bg-accent` (`components/ui/Button.tsx`). Change the token and every button,
+chip and tick changes together, and nobody can slip in a slightly different
+green.
+
+**Two looks from one set of data.** `screens/ResultsScreen.tsx` reads
+`plan.readiness.verdict`. `not_ready` shows the coral ring and "Fix these
+first"; anything else shows the lime ring and the three cards. Same plan, same
+component, one `if`.
+
+**Server-Sent Events and cancelling.** The server keeps one connection open
+and writes events down it (`step`, `explanation_delta`, `plan`).
+`lib/analysis.ts` listens with `EventSource`. Cancel does two things: an
+`AbortController` stops the upload request mid-flight, and `close()` hangs up
+the stream (an EventSource can't take an AbortController, so it has its own
+off switch).
+
+**Why it looks consistent.** One accent colour that always means "go" or "OK";
+amber only for warnings, coral only for blockers. One border colour, three
+radii (22, 14, 12), one 16px gap between cards. No shadows or gradients, so
+nothing competes with the content.
+
 ## Deploying the website to Vercel
 
 The order matters, because each step needs the one before it:

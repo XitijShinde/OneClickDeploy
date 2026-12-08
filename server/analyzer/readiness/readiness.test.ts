@@ -4,6 +4,7 @@ import { PlanSchema, ReadinessSchema, type Finding } from "../../../shared/plan.
 import { analyzeProject } from "../analyze.js";
 import { collectEvidence } from "../evidence.js";
 import { scanProject } from "../scan.js";
+import { fallbackVariable } from "./checks/hardcoded-localhost.js";
 import { largeFiles } from "./checks/index.js";
 import { CHECKS, runReadiness } from "./index.js";
 import { buildVerdict } from "./verdict.js";
@@ -33,6 +34,62 @@ describe("every check fires on its own fixture", () => {
     expect(found[0].fix).toContain("environment variable");
     expect(verdict).toBe("not_ready");
     expect(score).toBe(75);
+  });
+
+  it("hardcoded-localhost: a deploy-ready project with localhost only in .env.example is ready", () => {
+    const { findings, verdict, score } = readinessOf("deploy-check");
+
+    expect(findings.filter((finding) => finding.severity === "blocker")).toEqual([]);
+    expect(verdict).toBe("ready");
+    expect(score).toBeGreaterThanOrEqual(95);
+    expect(from(findings, "hardcoded-localhost")).toMatchObject([
+      { severity: "info", file: "client/.env.example", line: 2, title: "Set VITE_API_URL to your deployed backend link when deploying" },
+    ]);
+  });
+
+  it("hardcoded-localhost: notes-app's hardcoded URL in client/src/api.js is still a blocker", () => {
+    const found = from(readinessOf("notes-app").findings, "hardcoded-localhost");
+
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ severity: "blocker", file: "client/src/api.js", line: 3, title: "Frontend code calls http://localhost:5000" });
+  });
+
+  it("hardcoded-localhost: a default after an env variable is only a warning", () => {
+    const { findings, verdict } = readinessOf("localhost-fallback");
+    const found = from(findings, "hardcoded-localhost");
+
+    expect(found).toMatchObject([
+      { severity: "warning", file: "src/main.jsx", line: 3, fix: "Set VITE_API_URL on the host to your deployed backend URL." },
+    ]);
+    expect(verdict).toBe("ready_with_warnings");
+  });
+
+  it("hardcoded-localhost: recognises the fallback patterns in JavaScript and Python", () => {
+    expect(fallbackVariable('const url = import.meta.env.VITE_API_URL || "http://localhost:3000";')).toBe("VITE_API_URL");
+    expect(fallbackVariable("const url = process.env.API_URL ?? 'http://127.0.0.1:5000';")).toBe("API_URL");
+    expect(fallbackVariable('const url = process.env["API_URL"] || `http://localhost:5000`;')).toBe("API_URL");
+    expect(fallbackVariable('API = os.environ.get("API_URL", "http://localhost:8000")')).toBe("API_URL");
+    expect(fallbackVariable("API = os.getenv('API_URL', 'http://localhost:8000')")).toBe("API_URL");
+    expect(fallbackVariable('fetch("http://localhost:5000/api")')).toBeNull();
+    expect(fallbackVariable('const url = "http://localhost:3000" || import.meta.env.VITE_API_URL;')).toBeNull();
+  });
+
+  it("hardcoded-localhost: localhost in docs, tests, package.json or .env.example is never a blocker", () => {
+    const { findings, verdict, score } = readinessOf("localhost-docs-only");
+    const found = from(findings, "hardcoded-localhost");
+
+    expect(found).toMatchObject([{ severity: "info", file: ".env.example", line: 2 }]);
+    expect(verdict).toBe("ready");
+    expect(score).toBe(100);
+  });
+
+  it("hardcoded-localhost: the example env variable reaches the Env variables list", async () => {
+    const plan = await analyzeProject({
+      projectDir: path.join(projects, "localhost-docs-only"),
+      projectName: "localhost-docs-only",
+      createMessage: null,
+    });
+    expect(plan.requiredEnvVars).toContain("VITE_API_URL");
   });
 
   it("import-case: finds an import that only matches when capitals are ignored", () => {
