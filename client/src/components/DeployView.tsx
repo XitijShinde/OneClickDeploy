@@ -44,10 +44,17 @@ function formatSeconds(total: number): string {
 
 type StepState = "done" | "current" | "failed" | "waiting";
 
+// A website on Vercel is only files, so there is no server to start.
+function stepsFor(service: ServiceDeploy): FriendlyStageName[] {
+  return service.platform === "vercel" ? FRIENDLY_STAGES.filter((stage) => stage !== "start") : FRIENDLY_STAGES;
+}
+
 function stepStates(service: ServiceDeploy): StepState[] {
-  if (service.status === "live") return FRIENDLY_STAGES.map(() => "done");
-  const reached = service.stage ? FRIENDLY_STAGES.indexOf(service.stage) : 0;
-  return FRIENDLY_STAGES.map((_, index) => {
+  const steps = stepsFor(service);
+  if (service.status === "live") return steps.map(() => "done");
+  const found = service.stage ? steps.indexOf(service.stage) : 0;
+  const reached = found === -1 ? steps.indexOf("build") : found;
+  return steps.map((_, index) => {
     if (index < reached) return "done";
     if (index > reached) return "waiting";
     return service.status === "failed" ? "failed" : "current";
@@ -63,6 +70,7 @@ function StepMark({ state }: { state: StepState }) {
 
 function currentMessage(service: ServiceDeploy): string {
   if (service.waking) return "Waiting for your server to answer. A free server can take up to a minute to wake up.";
+  if (service.stage === "live") return service.detail;
   return service.message || "Getting ready to start";
 }
 
@@ -70,7 +78,7 @@ function Steps({ service }: { service: ServiceDeploy }) {
   const states = stepStates(service);
   return (
     <ol className="mt-4 space-y-3" aria-label={`${ROLE_NAMES[service.role]} progress`}>
-      {FRIENDLY_STAGES.map((stage, index) => (
+      {stepsFor(service).map((stage, index) => (
         <li key={stage} className="flex items-start gap-3">
           <span className="mt-1 flex h-4 w-4 shrink-0 items-center justify-center">
             <StepMark state={states[index]} />

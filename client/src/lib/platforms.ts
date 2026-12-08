@@ -10,6 +10,10 @@ export function canDeployTo(plan: Plan, platform: Platform): boolean {
   return plan.enabledPlatforms.includes(platform);
 }
 
+export function hasDeployableFrontend(plan: Plan): boolean {
+  return plan.services.some((service) => service.role === "frontend" && service.platform === "vercel" && canDeployTo(plan, "vercel"));
+}
+
 export function hasDeployableBackend(plan: Plan): boolean {
   return plan.services.some((service) => service.role === "backend" && service.platform === "render" && canDeployTo(plan, "render"));
 }

@@ -1,0 +1,4 @@
+{
+  // Aliases must be ignored by the check.
+  "compilerOptions": { "paths": { "@/*": ["./src/*"] } }
+}

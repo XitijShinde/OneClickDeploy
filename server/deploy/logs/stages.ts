@@ -28,7 +28,7 @@ export const STAGE_RULES: StageRule[] = [
   { stage: "install", pattern: /\b(npm (install|ci)|pip install|yarn install|pnpm install|Collecting \S+|Installing dependencies|Installing collected packages|Running "install" command)\b/i, message: fixed("Installing the packages your project needs") },
 
   // Building.
-  { stage: "build", pattern: /\b(vite build|next build|react-scripts build|Running build|Running "(npm run )?build"|npm run build|Creating an optimized production build|building for production)/i, message: fixed("Building your website") },
+  { stage: "build", pattern: /\b(vite build|next build|react-scripts build|Running build(?! in )|Running "(npm run )?build"|npm run build|Creating an optimized production build|building for production)/i, message: fixed("Building your website") },
   { stage: "build", pattern: /==> Uploading build|Build successful|Compiled successfully|built in \d/i, message: fixed("Your project built without errors") },
 
   // Starting the server.

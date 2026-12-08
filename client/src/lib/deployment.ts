@@ -81,6 +81,10 @@ function setUrlDeployment(id: string | null) {
   window.history.replaceState(null, "", url);
 }
 
+// Used when a stage or diagnosis arrives before the service's first event.
+const platformOf = (state: DeploymentState, role: ServiceDeploy["role"]) =>
+  state.services.find((service) => service.role === role)?.platform ?? (role === "frontend" ? "vercel" : "render");
+
 const parse = <T,>(message: Event) => JSON.parse((message as MessageEvent).data) as T;
 
 export function useDeployment(projectId: string | null) {
@@ -127,8 +131,7 @@ export function useDeployment(projectId: string | null) {
       source.addEventListener("stage", (message) => {
         const stage = parse<FriendlyStage>(message);
         setState((current) => {
-          const platform = current.services.find((service) => service.role === stage.service)?.platform ?? "render";
-          return updateService(current, stage.service, platform, () => ({ stage: stage.stage, message: stage.message }));
+          return updateService(current, stage.service, platformOf(current, stage.service), () => ({ stage: stage.stage, message: stage.message }));
         });
       });
 
@@ -144,8 +147,7 @@ export function useDeployment(projectId: string | null) {
       source.addEventListener("diagnosis", (message) => {
         const diagnosis = parse<Diagnosis>(message);
         setState((current) => {
-          const platform = current.services.find((service) => service.role === diagnosis.service)?.platform ?? "render";
-          return updateService(current, diagnosis.service, platform, () => ({ diagnosis, status: "failed" }));
+          return updateService(current, diagnosis.service, platformOf(current, diagnosis.service), () => ({ diagnosis, status: "failed" }));
         });
       });
 
@@ -199,12 +201,16 @@ export function useDeployment(projectId: string | null) {
     [listen],
   );
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (env: Record<string, string> = {}) => {
     if (!projectId) return;
     setState({ ...EMPTY, phase: "starting" });
 
     try {
-      const response = await fetch(`/api/projects/${projectId}/deploy`, { method: "POST" });
+      const response = await fetch(`/api/projects/${projectId}/deploy`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ env }),
+      });
       const data = (await response.json()) as { deploymentId?: string; error?: string };
 
       if (!response.ok || !data.deploymentId) {

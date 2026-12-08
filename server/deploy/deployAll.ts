@@ -4,14 +4,14 @@ import { pushProjectToGitHub, type GitHubOptions } from "./github.js";
 import { diagnoseFailure } from "./logs/diagnose.js";
 import { followRenderLogs, type LogFollower } from "./logs/render.js";
 import { createLogSession } from "./logs/session.js";
-import { deployToRender, renderBuildCommand, type RenderOptions, type RenderStage } from "./render.js";
+import { deployToRender, renderBuildCommand, updateEnvAndRedeploy, type RenderOptions, type RenderStage } from "./render.js";
+import { deployToVercel, type VercelDeployOptions } from "./vercelDeploy.js";
 
 // The deploy order is forced by what each step needs from the one before it:
 //   1. the backend goes up first, because only then does its URL exist
 //   2. the frontend is built with that URL baked in
 //   3. the backend is told the frontend's address, so CORS lets the real site in
-// Steps 2 and 3 need a Vercel adapter, which isn't built yet, so they report
-// themselves as skipped rather than silently doing nothing.
+// A part we can't deploy reports itself as skipped rather than going quiet.
 
 export type DeployAllOptions = {
   projectDir: string;
@@ -19,6 +19,8 @@ export type DeployAllOptions = {
   plan: Plan;
   github?: GitHubOptions;
   render?: RenderOptions;
+  vercel?: VercelDeployOptions | null; // Null when no Vercel account is connected.
+  envVars?: Record<string, string>; // Settings the user typed on the page.
   provider?: AiProvider | null;
   cacheDir?: string; // Where AI diagnoses are cached by log hash.
   logPollMs?: number;
@@ -54,6 +56,23 @@ export function backendsOf(plan: Plan): Service[] {
   return plan.services.filter((service) => service.role === "backend" && service.platform === "render");
 }
 
+export function frontendsOf(plan: Plan): Service[] {
+  return plan.services.filter((service) => service.role === "frontend" && service.platform === "vercel");
+}
+
+// These names are built into the browser code, so only they may go to a
+// frontend that has a backend. Everything else stays on the server.
+const PUBLIC_ENV = /^(VITE_|NEXT_PUBLIC_|REACT_APP_|PUBLIC_)/;
+
+export function splitEnvVars(plan: Plan, envVars: Record<string, string> = {}) {
+  const entries = Object.entries(envVars);
+  const hasBackend = backendsOf(plan).length > 0;
+  return {
+    frontend: Object.fromEntries(entries.filter(([key]) => !hasBackend || PUBLIC_ENV.test(key))),
+    backend: Object.fromEntries(entries.filter(([key]) => !PUBLIC_ENV.test(key))),
+  };
+}
+
 /** What Render should be told to run, derived from the plan and nothing else. */
 function renderRuntimeOf(service: Service): "node" | "python" | "docker" {
   if (service.runtime === "docker") return "docker";
@@ -68,13 +87,13 @@ async function deployBackend(
   reporter: Reporter,
 ): Promise<{ deployed: DeployedService; failure?: DeployAllResult["error"] }> {
   const startedAt = Date.now();
-  const envVars: Record<string, string> = {};
+  const envVars = splitEnvVars(options.plan, options.envVars).backend;
   const emit = (stage: DeployEvent["stage"], status: DeployEvent["status"], detail: string, url?: string) =>
     onEvent({ role: "backend", platform: "render", stage, status, detail, ...(url ? { url } : {}) });
   const logs = createLogSession({
     service: "backend",
     platform: "render",
-    envValues: Object.values(envVars),
+    envValues: Object.values(options.envVars ?? {}),
     onLogs: reporter.onLogs,
     onStage: reporter.onStage,
   });
@@ -167,17 +186,126 @@ async function deployBackend(
 
   logs.stage("live", "Your app is live");
   emit("live", "done", result.url ? `Live at ${result.url}` : "Live", result.url ?? undefined);
-  reporter.onSummary?.(successSummary(options.projectName, result.url, startedAt));
+  reporter.onSummary?.(successSummary("backend", options.projectName, result.url, startedAt));
   return { deployed };
 }
 
-function successSummary(projectName: string, url: string | null, startedAt: number): DeploySummary {
+async function deployFrontend(
+  service: Service,
+  vercel: VercelDeployOptions,
+  backendUrl: string | undefined,
+  options: DeployAllOptions,
+  onEvent: OnEvent,
+  reporter: Reporter,
+): Promise<{ deployed?: DeployedService; failure?: DeployAllResult["error"] }> {
+  const startedAt = Date.now();
+  const emit = (stage: DeployEvent["stage"], status: DeployEvent["status"], detail: string, url?: string) =>
+    onEvent({ role: "frontend", platform: "vercel", stage, status, detail: detail.slice(0, 300), ...(url ? { url } : {}) });
+  const logs = createLogSession({
+    service: "frontend",
+    platform: "vercel",
+    envValues: [...Object.values(options.envVars ?? {}), vercel.token],
+    onLogs: reporter.onLogs,
+    onStage: reporter.onStage,
+  });
+
+  emit("pushing", "running", "Uploading your website to Vercel");
+  logs.stage("code", "Getting your code ready");
+
+  // The backend's address has to be set before the build, which bakes it in.
+  const env = splitEnvVars(options.plan, options.envVars).frontend;
+  if (backendUrl && service.apiUrlEnvVar) env[service.apiUrlEnvVar] = backendUrl;
+
+  const result = await deployToVercel(
+    { projectDir: options.projectDir, projectName: options.projectName, service, env },
+    vercel,
+    {
+      onUploaded: () => emit("building", "running", "Installing and building your website"),
+      onLines: (raw) => logs.add(raw),
+    },
+  );
+
+  const deployed: DeployedService = {
+    role: "frontend",
+    platform: "vercel",
+    ...(result.url ? { url: result.url } : {}),
+    // Only recorded for our own account, which is all cleanup may delete.
+    ...(vercel.ownedByServer ? { serviceId: result.projectName } : {}),
+  };
+
+  if (result.status === "failed") {
+    if (result.error) logs.add([{ id: "vercel-error", ts: "", text: result.error, level: "error" }]);
+    const diagnosis = await diagnoseFailure({
+      service: "frontend",
+      lines: logs.texts(),
+      plan: options.plan,
+      projectDir: options.projectDir,
+      rootDirectory: service.rootDirectory,
+      provider: options.provider,
+      cacheDir: options.cacheDir,
+    });
+    reporter.onDiagnosis?.(diagnosis);
+    emit("failed", "failed", "The website didn't build");
+    return {
+      deployed,
+      failure: { message: diagnosis.headline, explanation: diagnosis.whatHappened, logs: diagnosis.errorLines ?? [] },
+    };
+  }
+
+  logs.stage("live", "Your app is live");
+  emit(
+    "live",
+    "done",
+    result.protectionDetected
+      ? "Live, but Vercel asks visitors to sign in. Turn off Deployment Protection in the project's settings."
+      : `Live at ${result.url}`,
+    result.url ?? undefined,
+  );
+  reporter.onSummary?.(successSummary("frontend", options.projectName, result.url, startedAt));
+  return { deployed };
+}
+
+// Step 3: the backend only learns the website's address once it exists. It
+// restarts so its CORS rule can let the website call it.
+async function allowFrontend(
+  serviceId: string,
+  frontendUrl: string,
+  backendUrl: string | undefined,
+  options: DeployAllOptions,
+  onEvent: OnEvent,
+): Promise<DeployAllResult["error"] | undefined> {
+  const emit = (stage: DeployEvent["stage"], status: DeployEvent["status"], detail: string) =>
+    onEvent({ role: "backend", platform: "render", stage, status, detail, ...(backendUrl ? { url: backendUrl } : {}) });
+  const failed = {
+    message: `Your website is live, but the backend didn't restart. Set FRONTEND_URL to ${frontendUrl} on Render and deploy it again.`,
+    explanation: `Set FRONTEND_URL to ${frontendUrl} on the backend in Render, then deploy it again.`,
+    logs: [],
+  };
+
+  emit("starting", "running", "Telling your backend your website's address");
+  try {
+    // Render replaces the whole list, so the typed settings are sent again.
+    const envVars = { ...splitEnvVars(options.plan, options.envVars).backend, FRONTEND_URL: frontendUrl };
+    const result = await updateEnvAndRedeploy(serviceId, envVars, () => {}, options.render);
+    if (result.status === "failed") {
+      emit("failed", "failed", failed.message);
+      return failed;
+    }
+  } catch {
+    emit("failed", "failed", failed.message);
+    return failed;
+  }
+  emit("live", "done", "Your backend now accepts requests from your website");
+  return undefined;
+}
+
+function successSummary(role: "backend" | "frontend", projectName: string, url: string | null, startedAt: number): DeploySummary {
   const seconds = Math.round((Date.now() - startedAt) / 1000);
   const took = seconds >= 60 ? `${Math.floor(seconds / 60)} min ${seconds % 60} s` : `${seconds} s`;
   return {
-    service: "backend",
-    platform: "render",
-    message: `The ${projectName} backend is running on Render${url ? ` at ${url}` : ""}. It took ${took}.`.slice(0, 300),
+    service: role,
+    platform: role === "backend" ? "render" : "vercel",
+    message: `The ${projectName} ${role === "backend" ? "backend is running on Render" : "website is running on Vercel"}${url ? ` at ${url}` : ""}. It took ${took}.`.slice(0, 300),
     ...(url ? { url } : {}),
     seconds,
   };
@@ -190,55 +318,63 @@ function successSummary(projectName: string, url: string | null, startedAt: numb
 export async function deployAll(options: DeployAllOptions, onEvent: OnEvent, reporter: Reporter = {}): Promise<DeployAllResult> {
   const services: DeployedService[] = [];
   const backends = backendsOf(options.plan);
+  const frontends = frontendsOf(options.plan);
+  const skip = (role: DeployEvent["role"], platform: DeployEvent["platform"], detail: string) =>
+    onEvent({ role, platform, stage: "skipped", status: "skipped", detail: detail.slice(0, 300) });
+  const failedStep = (role: "backend" | "frontend", error: unknown) => {
+    const message = (error instanceof Error ? error.message : String(error)).slice(0, 600);
+    const platform = role === "backend" ? "render" : "vercel";
+    onEvent({ role, platform, stage: "failed", status: "failed", detail: message.slice(0, 300) });
+    return { status: "failed" as const, services, error: { message, logs: [] } };
+  };
 
-  if (backends.length === 0 && options.plan.services.every((service) => service.role !== "backend")) {
-    onEvent({
-      role: "frontend",
-      platform: "vercel",
-      stage: "skipped",
-      status: "skipped",
-      detail: "This project has no backend, and deploying frontends isn't wired up yet.",
-    });
+  if (backends.length === 0 && (frontends.length === 0 || !options.vercel)) {
+    if (frontends.length > 0) skip("frontend", "vercel", "Connect your Vercel account to deploy this website.");
     return { status: "failed", services, error: { message: "There is nothing we can deploy yet for this project.", logs: [] } };
   }
 
-  // Step 1: every backend.
+  // Step 1: the backend.
   for (const service of backends) {
     try {
       const { deployed, failure } = await deployBackend(service, options, onEvent, reporter);
       services.push(deployed);
       if (failure) return { status: "failed", services, error: failure };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      onEvent({ role: "backend", platform: "render", stage: "failed", status: "failed", detail: message.slice(0, 300) });
-      return { status: "failed", services, error: { message, logs: [] } };
+      return failedStep("backend", error);
+    }
+  }
+  const backend = services.find((service) => service.role === "backend");
+
+  // Step 2: the frontend, built with the backend's address.
+  for (const service of frontends) {
+    if (!options.vercel) {
+      skip(
+        "frontend",
+        "vercel",
+        backend?.url
+          ? `Connect your Vercel account to deploy the website. If you host it yourself, set ${service.apiUrlEnvVar ?? "your API URL variable"} to ${backend.url}.`
+          : "Connect your Vercel account to deploy the website.",
+      );
+      continue;
+    }
+    try {
+      const { deployed, failure } = await deployFrontend(service, options.vercel, backend?.url, options, onEvent, reporter);
+      if (deployed) services.push(deployed);
+      if (failure) return { status: "failed", services, error: failure };
+    } catch (error) {
+      return failedStep("frontend", error);
     }
   }
 
-  // Steps 2 and 3: not built yet, and said so rather than skipped in silence.
-  const backendUrl = services.find((service) => service.role === "backend")?.url;
+  // Step 3: let the website call the backend.
+  const frontendUrl = services.find((service) => service.role === "frontend")?.url;
+  if (backend?.serviceId && frontendUrl) {
+    const failure = await allowFrontend(backend.serviceId, frontendUrl, backend.url, options, onEvent);
+    if (failure) return { status: "failed", services, error: failure };
+  }
 
-  for (const service of options.plan.services) {
-    if (service.role === "frontend") {
-      onEvent({
-        role: "frontend",
-        platform: "vercel",
-        stage: "skipped",
-        status: "skipped",
-        detail: backendUrl
-          ? `Deploying to Vercel isn't wired up yet. Set ${service.apiUrlEnvVar ?? "your API URL variable"} to ${backendUrl} when you deploy it yourself.`
-          : "Deploying to Vercel isn't wired up yet.",
-      });
-    }
-    if (service.role === "database") {
-      onEvent({
-        role: "database",
-        platform: "neon",
-        stage: "skipped",
-        status: "skipped",
-        detail: "Creating the database on Neon isn't wired up yet. Set DATABASE_URL on the backend by hand for now.",
-      });
-    }
+  if (options.plan.services.some((service) => service.role === "database") && !options.envVars?.DATABASE_URL) {
+    skip("database", "neon", "Creating the database on Neon isn't wired up yet. Type DATABASE_URL in the settings before you deploy.");
   }
 
   return { status: services.some((service) => service.url) ? "live" : "failed", services };

@@ -7,13 +7,16 @@ import { ReadinessCard } from "./components/ReadinessCard";
 import { StepList } from "./components/StepList";
 import { SummaryCard } from "./components/SummaryCard";
 import { UploadView } from "./components/UploadView";
+import { VercelStatus } from "./components/VercelStatus";
 import { PrimaryButton, SecondaryButton } from "./components/shared";
 import { useAnalysis } from "./lib/analysis";
 import { deploymentIdFromUrl, useDeployment } from "./lib/deployment";
+import { useVercel } from "./lib/vercel";
 
 export default function App() {
   const { analysis, run, retry, reset, projectId } = useAnalysis();
   const { deployment, start, resume, reset: resetDeploy } = useDeployment(projectId);
+  const { connection, disconnect } = useVercel();
   const { phase, plan, readiness, steps, summary, fileName } = analysis;
   const working = phase === "uploading" || phase === "streaming";
   const deploying = deployment.phase !== "idle";
@@ -33,7 +36,10 @@ export default function App() {
 
   return (
     <div className="mx-auto min-h-screen max-w-4xl px-4 py-6 sm:px-8 sm:py-10">
-      <header className="mb-10 font-display text-lg font-bold sm:mb-14">One-Click Deploy</header>
+      <header className="mb-10 flex flex-wrap items-center justify-between gap-4 sm:mb-14">
+        <span className="font-display text-lg font-bold">One-Click Deploy</span>
+        <VercelStatus connection={connection} onDisconnect={disconnect} />
+      </header>
 
       <main>
         {phase === "idle" && !deployOnly && <UploadView error={analysis.error} onFile={run} />}
@@ -72,7 +78,7 @@ export default function App() {
             {deploying ? (
               <DeployView deployment={deployment} onUploadFixed={startOver} onBack={resetDeploy} />
             ) : (
-              plan && <ActionBar plan={plan} onDeploy={start} onReset={startOver} />
+              plan && <ActionBar plan={plan} vercelConnected={connection.connected} onDeploy={start} onReset={startOver} />
             )}
 
             {plan && <DetailSections plan={plan} />}
