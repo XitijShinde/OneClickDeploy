@@ -1,5 +1,11 @@
-import { useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import type { Explanation, Plan, Service } from "../../shared/plan";
+import {
+  DeployPanel,
+  DeploymentHistory,
+  type DeploymentHistoryItem,
+  type VercelConnection,
+} from "./DeployPanel";
 
 const MAX_BYTES = 100 * 1024 * 1024;
 const PLATFORM_NAMES = { vercel: "Vercel", render: "Render", neon: "Neon" } as const;
@@ -28,6 +34,39 @@ async function postJson<T>(url: string, body?: FormData): Promise<T> {
 
 export default function App() {
   const [status, setStatus] = useState<Status>({ name: "idle" });
+  const [connection, setConnection] = useState<VercelConnection>({ connected: false });
+  const [history, setHistory] = useState<DeploymentHistoryItem[]>([]);
+
+  const refreshHistory = useCallback(() => {
+    fetch("/api/deployments")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { deployments?: DeploymentHistoryItem[] } | null) => {
+        if (data?.deployments) setHistory(data.deployments);
+      })
+      .catch(() => {});
+  }, []);
+
+  const refreshConnection = useCallback(() => {
+    fetch("/api/me")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: VercelConnection | null) => {
+        const next = data ?? { connected: false };
+        setConnection(next);
+        if (next.connected) refreshHistory();
+        else setHistory([]);
+      })
+      .catch(() => setConnection({ connected: false }));
+  }, [refreshHistory]);
+
+  useEffect(() => {
+    refreshConnection();
+  }, [refreshConnection]);
+
+  const disconnect = async () => {
+    await fetch("/api/integrations/vercel/disconnect", { method: "POST" }).catch(() => {});
+    setConnection((prev) => ({ connected: false, allowPastedToken: prev.allowPastedToken }));
+    setHistory([]);
+  };
 
   const analyze = async (file: File) => {
     if (!file.name.toLowerCase().endsWith(".zip")) {
@@ -55,7 +94,30 @@ export default function App() {
 
   return (
     <div className="mx-auto min-h-screen max-w-4xl px-4 py-6 sm:px-8 sm:py-10">
-      <header className="mb-10 font-display text-lg font-bold sm:mb-14">One-Click Deploy</header>
+      <header className="mb-10 flex flex-wrap items-center justify-between gap-4 sm:mb-14">
+        <span className="font-display text-lg font-bold">One-Click Deploy</span>
+        <div className="flex items-center gap-3 text-sm">
+          {connection.connected ? (
+            <>
+              <span className="text-muted">Connected as {connection.accountName ?? "Vercel account"}</span>
+              <button
+                type="button"
+                onClick={disconnect}
+                className="cursor-pointer border border-line px-3 py-1.5 font-medium hover:bg-route-soft"
+              >
+                Disconnect
+              </button>
+            </>
+          ) : (
+            <a
+              href="/api/integrations/vercel/install"
+              className="border border-line px-3 py-1.5 font-medium hover:bg-route-soft"
+            >
+              Connect Vercel
+            </a>
+          )}
+        </div>
+      </header>
       <main>
         {status.name === "idle" && <UploadView error={status.error} onFile={analyze} />}
         {(status.name === "uploading" || status.name === "analyzing") && <WorkingView status={status} />}
@@ -64,10 +126,14 @@ export default function App() {
             plan={status.plan}
             fileName={status.fileName}
             projectId={status.projectId}
+            connection={connection}
+            onConnectionChange={refreshConnection}
+            onDeployed={refreshHistory}
             onPlan={(plan) => setStatus({ ...status, plan })}
             onReset={() => setStatus({ name: "idle" })}
           />
         )}
+        <DeploymentHistory items={history} />
       </main>
     </div>
   );
@@ -317,10 +383,13 @@ function ExplanationView({ explanation }: { explanation: Explanation }) {
   );
 }
 
-function ResultView({ plan, fileName, projectId, onPlan, onReset }: {
+function ResultView({ plan, fileName, projectId, connection, onConnectionChange, onDeployed, onPlan, onReset }: {
   plan: Plan;
   fileName: string;
   projectId: string;
+  connection: VercelConnection;
+  onConnectionChange: () => void;
+  onDeployed: () => void;
   onPlan: (plan: Plan) => void;
   onReset: () => void;
 }) {
@@ -350,6 +419,13 @@ function ResultView({ plan, fileName, projectId, onPlan, onReset }: {
       <h1 className="font-display text-5xl leading-[1.05] font-extrabold tracking-tight sm:text-6xl">{plan.projectName}</h1>
       <p className="mt-5 max-w-3xl text-xl leading-relaxed">{plan.summary}</p>
       <div className="mt-6"><StatusBanner plan={plan} /></div>
+      <DeployPanel
+        plan={plan}
+        projectId={projectId}
+        connection={connection}
+        onConnectionChange={onConnectionChange}
+        onDeployed={onDeployed}
+      />
 
       <section className="mt-12">
         <h2 className="mb-5 font-display text-2xl font-bold">Where each part should go</h2>
