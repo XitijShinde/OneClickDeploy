@@ -15,6 +15,25 @@ export function anthropicProvider(createMessage: CreateMessage, model: string): 
   return {
     name: `anthropic:${model}`,
     startChat: (system, tools) => new AnthropicChat(createMessage, model, system, tools),
+
+    // Not streamed: one call, then the whole answer is handed over at once.
+    // The caller sees one large delta instead of many small ones.
+    async streamText(request, onDelta) {
+      const response = await createMessage({
+        model,
+        max_tokens: request.maxOutputTokens,
+        system: request.system,
+        messages: [{ role: "user", content: request.prompt }],
+      });
+
+      const text = response.content
+        .filter((block): block is Anthropic.TextBlock => block.type === "text")
+        .map((block) => block.text)
+        .join("");
+      if (text.length > 0) onDelta(text);
+
+      return { text, inputTokens: response.usage.input_tokens, outputTokens: response.usage.output_tokens };
+    },
   };
 }
 

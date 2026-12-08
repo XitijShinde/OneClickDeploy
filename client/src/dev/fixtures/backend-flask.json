@@ -1,0 +1,176 @@
+{
+  "projectName": "backend-flask",
+  "projectType": "python-backend",
+  "summary": "backend-flask has a Flask backend and a Postgres database. Scanned 2 project files. Recommended: Render, Neon.",
+  "platform": "render",
+  "rootDirectory": ".",
+  "installCommand": "pip install -r requirements.txt",
+  "buildCommand": null,
+  "outputDirectory": null,
+  "startCommand": "gunicorn app:app --bind 0.0.0.0:$PORT",
+  "services": [
+    {
+      "role": "backend",
+      "platform": "render",
+      "rootDirectory": ".",
+      "installCommand": "pip install -r requirements.txt",
+      "buildCommand": null,
+      "outputDirectory": null,
+      "startCommand": "gunicorn app:app --bind 0.0.0.0:$PORT",
+      "runtime": "python"
+    },
+    {
+      "role": "database",
+      "platform": "neon",
+      "rootDirectory": ".",
+      "installCommand": null,
+      "buildCommand": null,
+      "outputDirectory": null,
+      "startCommand": null
+    }
+  ],
+  "databaseType": "postgres",
+  "requiredEnvVars": [
+    "DATABASE_URL",
+    "FRONTEND_URL"
+  ],
+  "recommendation": {
+    "reasons": [
+      "Render fits a long-running Flask server.",
+      "Neon can create the Postgres database and return its connection URL."
+    ],
+    "alternatives": []
+  },
+  "confidence": "high",
+  "evidence": [
+    "Found \"flask\" in requirements.txt.",
+    "The app variable in app.py is \"app\".",
+    "Found \"psycopg2-binary\" in the project root.",
+    "Scanned 2 files."
+  ],
+  "warnings": [],
+  "supported": true,
+  "needsReview": false,
+  "enabledPlatforms": [
+    "vercel",
+    "render",
+    "neon"
+  ],
+  "explanation": {
+    "stack": [
+      {
+        "category": "Backend",
+        "items": [
+          "Flask"
+        ]
+      },
+      {
+        "category": "Database",
+        "items": [
+          "Postgres"
+        ]
+      },
+      {
+        "category": "Language",
+        "items": [
+          "Python"
+        ]
+      },
+      {
+        "category": "Tooling",
+        "items": [
+          "pip"
+        ]
+      }
+    ],
+    "folders": [],
+    "files": [
+      {
+        "path": "requirements.txt",
+        "purpose": "Python packages installed with pip."
+      },
+      {
+        "path": "app.py",
+        "purpose": "Python web app entry file."
+      }
+    ],
+    "reasoning": [
+      {
+        "title": "Read every file in the upload",
+        "detail": "Listed 2 files. node_modules, build output, and secret files such as .env were left out, so nothing private was read.",
+        "files": [
+          "requirements.txt"
+        ]
+      },
+      {
+        "title": "Identified Flask as the backend in the project root",
+        "detail": "Found \"flask\" in requirements.txt. The app variable in app.py is \"app\". It installs with \"pip install -r requirements.txt\", starts with \"gunicorn app:app --bind 0.0.0.0:$PORT\".",
+        "files": [
+          "requirements.txt"
+        ]
+      },
+      {
+        "title": "Chose Render for the backend",
+        "detail": "Render keeps a process running and restarts it if it stops, which a Flask server needs.",
+        "files": [
+          "requirements.txt"
+        ]
+      },
+      {
+        "title": "Found a Postgres database",
+        "detail": "Found \"psycopg2-binary\" in the project root. Neon can create this database and hand back a connection URL for the backend.",
+        "files": [
+          "requirements.txt"
+        ]
+      },
+      {
+        "title": "Collected 2 environment variables",
+        "detail": "The code reads DATABASE_URL, FRONTEND_URL. The deploy fails or the app misbehaves if these aren't set on the host.",
+        "files": []
+      },
+      {
+        "title": "Checked what breaks after deploying",
+        "detail": "No localhost URLs, local-file databases, or missing commands were found.",
+        "files": []
+      }
+    ],
+    "deploymentSteps": [
+      {
+        "title": "Create the Postgres database on Neon",
+        "detail": "Do this first. Neon returns a connection URL, and the backend needs it as DATABASE_URL before it can start."
+      },
+      {
+        "title": "Deploy the backend on Render from the project root",
+        "detail": "Use install: pip install -r requirements.txt, start: gunicorn app:app --bind 0.0.0.0:$PORT. Set DATABASE_URL, FRONTEND_URL here, and copy the live URL when it finishes."
+      },
+      {
+        "title": "Open the live URL and check it really works",
+        "detail": "Load the page and make one request that reaches the backend. A successful build doesn't prove the site works."
+      }
+    ],
+    "rejected": [
+      {
+        "option": "Vercel for the backend",
+        "why": "Vercel runs short-lived functions, so a server that must stay running doesn't fit."
+      },
+      {
+        "option": "A build step",
+        "why": "No build script was found, so the files can be served as they are."
+      }
+    ],
+    "risks": [],
+    "source": "rules"
+  },
+  "readiness": {
+    "verdict": "ready",
+    "score": 100,
+    "findings": []
+  },
+  "analysis": {
+    "source": "rules",
+    "claudeCalls": 0,
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "cached": false
+  }
+}

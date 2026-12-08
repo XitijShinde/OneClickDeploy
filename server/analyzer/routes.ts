@@ -7,11 +7,57 @@ import { PlanSchema, type Plan } from "../../shared/plan.js";
 import { analyzeProject, type AiMode, type ExplainMode } from "./analyze.js";
 import { LIMITS, enabledPlatforms } from "./config.js";
 import { UnsafeZipError, extractZip } from "./extract.js";
+import { countBySeverity } from "./readiness/index.js";
+import { addMissingSummary, streamAnalysis, type StreamEvent, type SummaryOptions } from "./stream.js";
 
-const ANALYZER_VERSION = "3";
+// Bumped whenever a saved plan would look different, so old ones are redone.
+const ANALYZER_VERSION = "5";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-type ProjectMeta = { hash: string; name: string; withheldSecretFiles: string[] };
+type ProjectMeta = { hash: string; name: string; withheldSecretFiles: string[]; fileCount?: number };
+
+// Marks a cached plan as saved, like the POST route does.
+function asCached(plan: Plan): Plan {
+  return { ...plan, analysis: { ...plan.analysis, cached: true, inputTokens: 0, outputTokens: 0, claudeCalls: 0 } };
+}
+
+// A saved analysis still arrives as a stream, so the page behaves the same way.
+// If the saved plan has no plain explanation, it is written now and the plan
+// with it is returned, so the caller can save it. Otherwise no AI is used.
+async function replayCached(
+  saved: Plan,
+  send: (event: StreamEvent) => void,
+  summaryOptions: SummaryOptions,
+): Promise<Plan> {
+  const plan = asCached(saved);
+  send({ event: "step", data: { stage: "extract", status: "done", detail: "Using the saved analysis for this zip" } });
+
+  if (plan.readiness) {
+    const counts = countBySeverity(plan.readiness.findings);
+    send({
+      event: "step",
+      data: {
+        stage: "readiness",
+        status: "done",
+        detail: `${counts.blockers} blocker${counts.blockers === 1 ? "" : "s"}, ${counts.warnings} warning${counts.warnings === 1 ? "" : "s"}`,
+      },
+    });
+  }
+
+  const summary = saved.explanation?.plainSummary;
+  if (summary) {
+    send({ event: "step", data: { stage: "explain", status: "running" } });
+    for (const word of summary.split(" ")) send({ event: "explanation_delta", data: { text: `${word} ` } });
+    send({ event: "step", data: { stage: "explain", status: "done", detail: "Explanation written" } });
+  }
+
+  const completed = summary ? saved : await addMissingSummary(saved, summaryOptions, send);
+  const shown = completed === saved ? plan : asCached(completed);
+
+  if (shown.readiness) send({ event: "readiness", data: shown.readiness });
+  send({ event: "plan", data: { plan: shown } });
+  return completed;
+}
 
 export function createAnalyzerRouter(dataDir: string): Router {
   const projectsDir = path.join(dataDir, "projects");
@@ -34,7 +80,12 @@ export function createAnalyzerRouter(dataDir: string): Router {
       const hash = crypto.createHash("sha256").update(fs.readFileSync(req.file.path)).digest("hex");
       const extracted = extractZip(req.file.path, path.join(projectDir, "src"));
       const name = path.basename(req.file.originalname, path.extname(req.file.originalname)).replace(/[^\w.-]/g, "-").slice(0, 100) || "project";
-      const meta: ProjectMeta = { hash, name, withheldSecretFiles: extracted.withheldSecretFiles };
+      const meta: ProjectMeta = {
+        hash,
+        name,
+        withheldSecretFiles: extracted.withheldSecretFiles,
+        fileCount: extracted.fileCount,
+      };
       fs.writeFileSync(path.join(projectDir, "meta.json"), JSON.stringify(meta));
       res.status(201).json({ projectId: id });
     } catch (error) {
@@ -80,6 +131,74 @@ export function createAnalyzerRouter(dataDir: string): Router {
     const explainFailed = explain === "ai" && plan.explanation?.source !== "rules+ai";
     if (!explainFailed) fs.writeFileSync(cachePath, JSON.stringify(plan));
     res.json(plan);
+  });
+
+  // The live version of the route above. Same analysis, reported as it happens.
+  router.get("/projects/:id/analyze/stream", async (req, res) => {
+    const id = String(req.params.id);
+    const metaPath = path.join(projectsDir, id, "meta.json");
+    if (!UUID.test(id) || !fs.existsSync(metaPath)) {
+      res.status(404).json({ error: "Project not found." });
+      return;
+    }
+
+    const meta: ProjectMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no", // Stops a proxy holding the events back.
+    });
+    res.flushHeaders?.();
+    res.write(": connected\n\n");
+
+    // If the browser goes away, stop working on it.
+    const controller = new AbortController();
+    let open = true;
+    req.on("close", () => {
+      open = false;
+      controller.abort();
+    });
+
+    const send = (event: StreamEvent) => {
+      if (!open) return;
+      // JSON.stringify escapes newlines, which SSE data lines can't contain.
+      res.write(`event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`);
+    };
+
+    const key = crypto.createHash("sha256")
+      .update([ANALYZER_VERSION, meta.hash, "stream", enabledPlatforms().join(",")].join("|"))
+      .digest("hex");
+    const cachePath = path.join(cacheDir, `${key}.json`);
+
+    try {
+      if (fs.existsSync(cachePath)) {
+        const saved = PlanSchema.parse(JSON.parse(fs.readFileSync(cachePath, "utf8")));
+        const completed = await replayCached(saved, send, {
+          projectDir: path.join(projectsDir, id, "src"),
+          signal: controller.signal,
+        });
+        if (completed !== saved && open) fs.writeFileSync(cachePath, JSON.stringify(completed));
+      } else {
+        const plan = await streamAnalysis(
+          {
+            projectDir: path.join(projectsDir, id, "src"),
+            projectName: meta.name,
+            withheldSecretFiles: meta.withheldSecretFiles,
+            fileCount: meta.fileCount,
+            signal: controller.signal,
+          },
+          send,
+        );
+        if (plan && open) fs.writeFileSync(cachePath, JSON.stringify(plan));
+      }
+    } catch (error) {
+      console.error("Stream route failed:", error instanceof Error ? error.message : "unknown error");
+      send({ event: "error", data: { message: "Something went wrong while analyzing the project. Try again." } });
+    } finally {
+      if (open) res.end();
+    }
   });
 
   return router;
