@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { ProjectType } from "../../shared/plan.js";
 import { isBinary, readCapped, type ScanResult } from "./scan.js";
+import { isPlatformEnvVar } from "./config.js";
 
 export type AppCandidate = {
   dir: string;
@@ -11,6 +12,11 @@ export type AppCandidate = {
   buildCommand: string | null;
   outputDirectory: string | null;
   startCommand: string | null;
+  runtime: "node" | "python" | "docker" | "static";
+  // Frontend only: the env var the code reads the backend URL from.
+  apiUrlEnvVar?: string;
+  // System packages Render's normal build can't install, so we need Docker.
+  heavyPackages?: string[];
   evidence: string[];
 };
 
@@ -31,7 +37,6 @@ const PACKAGE_BYTES = 256 * 1024;
 const SOURCE_BYTES = 128 * 1024;
 const MAX_SOURCE_FILES = 400;
 const SOURCE_FILE = /\.(js|jsx|ts|tsx|mjs|cjs|vue|svelte|py)$/;
-const IGNORED_ENV_VARS = new Set(["NODE_ENV", "PORT", "PATH", "HOME", "PWD", "CI", "DEV", "PROD", "MODE", "SSR", "BASE_URL"]);
 const BACKEND_LABELS: Record<string, string> = { express: "Express", fastify: "Fastify", koa: "Koa", hapi: "Hapi", "@hapi/hapi": "Hapi", "@nestjs/core": "NestJS", hono: "Hono" };
 const NODE_BACKENDS = ["express", "fastify", "koa", "hapi", "@hapi/hapi", "@nestjs/core", "hono"];
 
@@ -67,7 +72,7 @@ function inspectPackageJson(file: string, scan: ScanResult, evidence: Evidence, 
 
   const install = installCommandFor(dir, scan);
   const build = scripts.build ? "npm run build" : null;
-  const base = { dir, installCommand: install, buildCommand: build, startCommand: null as string | null };
+  const base = { dir, installCommand: install, buildCommand: build, startCommand: null as string | null, runtime: "node" as const };
   const label = dir === "." ? "the project root" : `${dir}/`;
   const appsBefore = evidence.apps.length;
 
@@ -114,6 +119,38 @@ function viteOutputDir(dir: string, scan: ScanResult): string {
   return match?.[1] ?? "dist";
 }
 
+// Packages that need system libraries Render's normal Python build can't
+// install. These force a Dockerfile. The value is the apt package to install.
+export const HEAVY_PYTHON_PACKAGES: Record<string, string[]> = {
+  "opencv-python": ["libgl1", "libglib2.0-0"],
+  "opencv-contrib-python": ["libgl1", "libglib2.0-0"],
+  pytesseract: ["tesseract-ocr"],
+  tesserocr: ["tesseract-ocr", "libtesseract-dev"],
+  "ffmpeg-python": ["ffmpeg"],
+  moviepy: ["ffmpeg"],
+  dlib: ["cmake", "build-essential"],
+  "face-recognition": ["cmake", "build-essential"],
+  pdf2image: ["poppler-utils"],
+  "python-magic": ["libmagic1"],
+  weasyprint: ["libpango-1.0-0", "libpangoft2-1.0-0"],
+  pycairo: ["libcairo2-dev"],
+};
+
+// "app = Flask(__name__)" means gunicorn must be told app:app, not app:application.
+function appVariable(scan: ScanResult, file: string, framework: string): string | null {
+  const text = readCapped(scan.root, file, SOURCE_BYTES);
+  const pattern =
+    framework === "fastapi"
+      ? /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\w+\.)?FastAPI\s*\(/m
+      : /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\w+\.)?Flask\s*\(/m;
+  const direct = text.match(pattern);
+  if (direct) return direct[1];
+
+  // The app factory pattern: "def create_app():" returns the app instead.
+  if (/^\s*def\s+create_app\s*\(/m.test(text)) return "create_app()";
+  return null;
+}
+
 function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packages: Map<string, Record<string, string>>) {
   const dir = dirOf(file);
   const text = readCapped(scan.root, file, PACKAGE_BYTES).toLowerCase();
@@ -133,9 +170,16 @@ function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packa
 
   const entry = ["main.py", "app.py", "wsgi.py", "server.py"].find((name) => scan.byPath.has(inDir(dir, name)));
   const module = entry?.replace(".py", "");
+  const variable = entry && framework !== "django" ? appVariable(scan, inDir(dir, entry), framework) : null;
+  const extra: string[] = [];
+
   let startCommand: string | null = null;
-  if (framework === "fastapi" && module) startCommand = `uvicorn ${module}:app --host 0.0.0.0 --port $PORT`;
-  if (framework === "flask" && module) startCommand = `gunicorn ${module}:app --bind 0.0.0.0:$PORT`;
+  if (framework === "fastapi" && module && variable) {
+    startCommand = `uvicorn ${module}:${variable} --host 0.0.0.0 --port $PORT`;
+  }
+  if (framework === "flask" && module && variable) {
+    startCommand = `gunicorn ${module}:${variable} --bind 0.0.0.0:$PORT`;
+  }
   if (framework === "django") {
     const wsgi = scan.files.find((f) => f.path.startsWith(dir === "." ? "" : `${dir}/`) && f.path.endsWith("/wsgi.py"));
     if (wsgi) {
@@ -143,7 +187,20 @@ function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packa
       startCommand = `gunicorn ${relative.replace(/\.py$/, "").replaceAll("/", ".")}:application --bind 0.0.0.0:$PORT`;
     }
   }
-  if (!startCommand) evidence.unclearReasons.push(`The ${framework} backend in ${dir} has no clear entry file.`);
+  if (!startCommand) {
+    evidence.unclearReasons.push(
+      module && !variable
+        ? `The ${framework} backend in ${dir} has no app variable we could find in ${module}.py.`
+        : `The ${framework} backend in ${dir} has no clear entry file.`,
+    );
+  } else if (variable) {
+    extra.push(`The app variable in ${entry} is "${variable.replace("()", "")}".`);
+  }
+
+  const heavyPackages = Object.keys(HEAVY_PYTHON_PACKAGES).filter(has);
+  if (heavyPackages.length > 0) {
+    extra.push(`${heavyPackages.join(", ")} need system packages, so this builds with Docker.`);
+  }
 
   evidence.apps.push({
     dir,
@@ -154,7 +211,9 @@ function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packa
     buildCommand: null,
     outputDirectory: null,
     startCommand,
-    evidence: [`Found "${framework}" in ${file}.`],
+    runtime: heavyPackages.length > 0 ? "docker" : "python",
+    heavyPackages: heavyPackages.length > 0 ? heavyPackages : undefined,
+    evidence: [`Found "${framework}" in ${file}.`, ...extra],
   });
 }
 
@@ -188,10 +247,20 @@ function detectDatabase(scan: ScanResult, packages: Map<string, Record<string, s
   }
 }
 
+// The env var a frontend reads its backend address from, so a deploy can set
+// it to the Render URL before the frontend is built.
+export function apiUrlVarName(names: Iterable<string>): string | null {
+  const candidates = [...names].filter((name) => /API|BACKEND|SERVER/i.test(name) && /URL|URI|ENDPOINT/i.test(name));
+  // A plain "...API_URL" is a better guess than "...API_URL_V2".
+  return candidates.sort((a, b) => a.length - b.length)[0] ?? null;
+}
+
 function scanSource(scan: ScanResult, evidence: Evidence) {
   const envVars = new Set<string>();
   const localhostFiles: string[] = [];
-  const frontendDirs = evidence.apps.filter((app) => app.role === "frontend").map((app) => app.dir);
+  const frontends = evidence.apps.filter((app) => app.role === "frontend");
+  const frontendDirs = frontends.map((app) => app.dir);
+  const varsByApp = new Map<string, Set<string>>(frontends.map((app) => [app.dir, new Set<string>()]));
 
   const template = scan.files.find((f) => /(^|\/)\.env\.(example|sample|template)$/.test(f.path));
   if (template) {
@@ -210,13 +279,26 @@ function scanSource(scan: ScanResult, evidence: Evidence) {
       /os\.environ(?:\.get\(|\[)\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]/g,
       /os\.getenv\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]/g,
     ];
-    for (const pattern of patterns) for (const match of text.matchAll(pattern)) envVars.add(match[1]);
+    const owner = frontendDirs.find((dir) => dir === "." || file.path.startsWith(`${dir}/`));
+    for (const pattern of patterns) {
+      for (const match of text.matchAll(pattern)) {
+        envVars.add(match[1]);
+        if (owner !== undefined) varsByApp.get(owner)?.add(match[1]);
+      }
+    }
 
-    const inFrontend = frontendDirs.some((dir) => dir === "." || file.path.startsWith(`${dir}/`));
-    if (inFrontend && /https?:\/\/(localhost|127\.0\.0\.1)[:/'"`]/.test(text)) localhostFiles.push(file.path);
+    if (owner !== undefined && /https?:\/\/(localhost|127\.0\.0\.1)[:/'"`]/.test(text)) localhostFiles.push(file.path);
   }
 
-  evidence.envVars = [...envVars].filter((name) => !IGNORED_ENV_VARS.has(name)).sort().slice(0, 100);
+  for (const app of frontends) {
+    const found = apiUrlVarName([...(varsByApp.get(app.dir) ?? [])].filter((name) => !isPlatformEnvVar(name)));
+    if (found) {
+      app.apiUrlEnvVar = found;
+      app.evidence.push(`The frontend reads its backend address from ${found}.`);
+    }
+  }
+
+  evidence.envVars = [...envVars].filter((name) => !isPlatformEnvVar(name)).sort().slice(0, 100);
   evidence.localhostFiles = localhostFiles.slice(0, 5);
 }
 
@@ -255,6 +337,7 @@ export function collectEvidence(scan: ScanResult, fallbackName: string): Evidenc
         buildCommand: null,
         outputDirectory: ".",
         startCommand: null,
+        runtime: "static",
         evidence: [`Found ${pages[0].path} with no build setup.`],
       });
       evidence.unclearReasons = evidence.unclearReasons.filter((reason) => !reason.includes("web framework"));

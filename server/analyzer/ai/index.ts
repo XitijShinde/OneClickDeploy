@@ -1,12 +1,13 @@
 import { anthropicProvider, defaultCreateMessage, type CreateMessage } from "./anthropic.js";
-import { defaultGenerateContent, geminiProvider } from "./gemini.js";
+import { defaultGenerateContent, defaultStreamGenerateContent, geminiProvider } from "./gemini.js";
 import type { AiProvider } from "./provider.js";
 
-export type { AiChat, AiProvider, AiReply, AskOptions, ToolSpec } from "./provider.js";
+export type { AiChat, AiProvider, AiReply, AiTextRequest, AiTextResult, AskOptions, ToolSpec } from "./provider.js";
 export type { CreateMessage } from "./anthropic.js";
-export type { GenerateContent } from "./gemini.js";
+export type { GenerateContent, StreamGenerateContent } from "./gemini.js";
 export { anthropicProvider, defaultCreateMessage } from "./anthropic.js";
 export { geminiProvider, toGeminiSchema } from "./gemini.js";
+export { mockEnabled, mockProvider } from "./mock.js";
 
 const DEFAULT_MODELS = { gemini: "gemini-2.5-flash", anthropic: "claude-haiku-5-5" };
 
@@ -39,5 +40,10 @@ export function defaultProvider(model?: string): AiProvider | null {
 
   const generate = defaultGenerateContent();
   if (!generate) return null;
-  return geminiProvider(generate, model ?? process.env.GEMINI_MODEL ?? DEFAULT_MODELS.gemini);
+  // The streaming transport is separate, so a provider without it still works.
+  return geminiProvider(
+    generate,
+    model ?? process.env.GEMINI_MODEL ?? DEFAULT_MODELS.gemini,
+    defaultStreamGenerateContent() ?? undefined,
+  );
 }

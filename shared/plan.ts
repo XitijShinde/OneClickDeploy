@@ -19,6 +19,8 @@ const shortText = z.string().trim().min(1).max(300);
 const longText = z.string().trim().min(1).max(600);
 const filePath = z.string().trim().min(1).max(200);
 
+export const RUNTIMES = ["node", "python", "docker", "static"] as const;
+
 export const ServiceSchema = z.object({
   role: z.enum(ROLES),
   platform: z.enum(PLATFORMS),
@@ -27,6 +29,18 @@ export const ServiceSchema = z.object({
   buildCommand: z.string().max(200).nullable(),
   outputDirectory: z.string().max(200).nullable(),
   startCommand: z.string().max(200).nullable(),
+
+  // What Render should build this as. Optional, so older plans still parse.
+  runtime: z.enum(RUNTIMES).optional(),
+
+  // Frontend only: the env var that holds the backend URL, so a deploy can
+  // set it to the Render URL before the frontend is built.
+  apiUrlEnvVar: z.string().max(100).optional(),
+
+  // Set only when the backend needs system packages Render can't install.
+  // The text is kept so the user can read what we generated.
+  dockerfile: z.string().max(4000).optional(),
+  dockerfilePath: z.string().max(200).optional(),
 });
 
 // The project explanation. Optional, because it is only built when asked for.
@@ -41,7 +55,34 @@ export const ExplanationSchema = z.object({
   deploymentSteps: z.array(z.object({ title: shortText, detail: longText })).max(8),
   rejected: z.array(z.object({ option: z.string().max(100), why: shortText })).max(6),
   risks: z.array(shortText).max(6),
+  // The short beginner-friendly summary the streaming route types out.
+  plainSummary: longText.optional(),
+  // One line per hosting choice, for the "Where to host it" card.
+  hostingReasons: z
+    .array(z.object({ role: z.enum(ROLES), platform: z.enum(PLATFORMS), reason: shortText }))
+    .max(5)
+    .optional(),
   source: z.enum(["rules", "rules+ai"]),
+});
+
+// One deploy-readiness problem found in the uploaded code.
+export const FindingSchema = z.object({
+  checkId: z.string().min(1).max(60),
+  severity: z.enum(["blocker", "warning", "info"]),
+  title: shortText,
+  file: filePath.optional(),
+  line: z.number().int().min(1).optional(),
+  evidence: z.string().max(300).optional(),
+  fix: shortText,
+  autoFixable: z.boolean(),
+  plainExplanation: longText.optional(),
+});
+
+// Deploy readiness. Optional, so plans without it still parse.
+export const ReadinessSchema = z.object({
+  verdict: z.enum(["ready", "ready_with_warnings", "not_ready"]),
+  score: z.number().int().min(0).max(100),
+  findings: z.array(FindingSchema).max(50),
 });
 
 export const PlanSchema = z.object({
@@ -75,8 +116,12 @@ export const PlanSchema = z.object({
 
   supported: z.boolean(), // Can we deploy this now?
   needsReview: z.boolean(), // Could the analyzer reach a trustworthy answer?
+  // The platforms switched on with ENABLED_PLATFORMS when this plan was made.
+  // The hosting tiles and the Deploy button both read it.
+  enabledPlatforms: z.array(z.enum(PLATFORMS)).max(PLATFORMS.length).optional(),
 
   explanation: ExplanationSchema.optional(),
+  readiness: ReadinessSchema.optional(),
 
   analysis: z.object({
     // "rules+claude" is kept so older saved plans still load.
@@ -92,6 +137,8 @@ export const PlanSchema = z.object({
 export type Plan = z.infer<typeof PlanSchema>;
 export type Service = z.infer<typeof ServiceSchema>;
 export type Explanation = z.infer<typeof ExplanationSchema>;
+export type Finding = z.infer<typeof FindingSchema>;
+export type Readiness = z.infer<typeof ReadinessSchema>;
 export type ProjectType = (typeof PROJECT_TYPES)[number];
 export type Platform = (typeof PLATFORMS)[number];
 
@@ -121,3 +168,109 @@ export type AiExplanation = z.infer<typeof AiExplanationSchema>;
 // Older name, kept so nothing that imports it breaks.
 export const ClaudeSubmissionSchema = AiSubmissionSchema;
 export type ClaudeSubmission = AiSubmission;
+
+// ---------------------------------------------------------------------------
+// Deployment. One record per Deploy click, streamed to the website as it runs.
+// ---------------------------------------------------------------------------
+
+export const DEPLOY_STAGES = ["queued", "pushing", "building", "starting", "waking", "live", "failed", "skipped"] as const;
+
+export const DeployEventSchema = z.object({
+  role: z.enum(ROLES),
+  platform: z.enum(PLATFORMS),
+  stage: z.enum(DEPLOY_STAGES),
+  status: z.enum(["running", "done", "failed", "skipped"]),
+  detail: shortText,
+  url: z.string().max(300).optional(),
+});
+
+// What we created, so a test deploy can be cleaned up later.
+export const DeployedServiceSchema = z.object({
+  role: z.enum(ROLES),
+  platform: z.enum(PLATFORMS),
+  url: z.string().max(300).optional(),
+  serviceId: z.string().max(100).optional(),
+  repoName: z.string().max(200).optional(),
+  sharedService: z.boolean().optional(), // True when the fallback service was reused.
+});
+
+// One line of a build or server log, cleaned and redacted before it is stored.
+export const LogLineSchema = z.object({
+  service: z.enum(ROLES),
+  platform: z.enum(PLATFORMS),
+  ts: z.string().max(40),
+  text: z.string().max(500),
+  level: z.enum(["info", "warn", "error"]),
+});
+
+// The steps a beginner sees, worked out from the log by rules.
+export const FRIENDLY_STAGES = ["code", "install", "build", "start", "live"] as const;
+
+export const FriendlyStageSchema = z.object({
+  service: z.enum(ROLES),
+  stage: z.enum(FRIENDLY_STAGES),
+  message: z.string().max(200),
+});
+
+export const CodeFixSchema = z.object({
+  file: z.string().max(300),
+  before: z.string().max(3000),
+  after: z.string().max(3000),
+});
+
+// What went wrong and how to fix it, from the known-error rules and the AI.
+export const DiagnosisSchema = z.object({
+  service: z.enum(ROLES),
+  headline: z.string().max(200),
+  whatHappened: z.string().max(600),
+  file: z.string().max(300).optional(),
+  line: z.number().int().positive().optional(),
+  fixSteps: z.array(z.string().max(300)).max(4),
+  codeFix: CodeFixSchema.optional(),
+  confidence: z.enum(["high", "medium", "low"]),
+  source: z.enum(["rules", "rules+ai"]),
+  errorLines: z.array(z.string().max(500)).max(10).optional(),
+});
+
+export const DeploySummarySchema = z.object({
+  service: z.enum(ROLES),
+  platform: z.enum(PLATFORMS),
+  message: z.string().max(300),
+  url: z.string().max(300).optional(),
+  seconds: z.number().int().nonnegative(),
+});
+
+export const DeploymentSchema = z.object({
+  id: z.string().min(1).max(100),
+  projectId: z.string().min(1).max(100),
+  projectName: z.string().max(100),
+  status: z.enum(["running", "live", "failed"]),
+  events: z.array(DeployEventSchema).max(60),
+  services: z.array(DeployedServiceSchema).max(5),
+  error: z
+    .object({
+      message: z.string().max(600),
+      explanation: z.string().max(1200).optional(),
+      logs: z.array(z.string().max(500)).max(150),
+    })
+    .optional(),
+  startedAt: z.string().max(40),
+  finishedAt: z.string().max(40).optional(),
+  // Saved so the page can show everything again after a refresh.
+  logs: z.array(LogLineSchema).max(1500).optional(),
+  logsDropped: z.number().int().nonnegative().optional(), // Older lines cut to keep the record small.
+  stages: z.array(FriendlyStageSchema).max(60).optional(),
+  diagnoses: z.array(DiagnosisSchema).max(5).optional(),
+  summaries: z.array(DeploySummarySchema).max(5).optional(),
+});
+
+export type LogLine = z.infer<typeof LogLineSchema>;
+export type FriendlyStage = z.infer<typeof FriendlyStageSchema>;
+export type FriendlyStageName = (typeof FRIENDLY_STAGES)[number];
+export type Diagnosis = z.infer<typeof DiagnosisSchema>;
+export type CodeFix = z.infer<typeof CodeFixSchema>;
+export type DeploySummary = z.infer<typeof DeploySummarySchema>;
+export type DeployEvent = z.infer<typeof DeployEventSchema>;
+export type DeployedService = z.infer<typeof DeployedServiceSchema>;
+export type Deployment = z.infer<typeof DeploymentSchema>;
+export type DeployStage = (typeof DEPLOY_STAGES)[number];

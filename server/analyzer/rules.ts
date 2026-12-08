@@ -1,5 +1,6 @@
-import type { Explanation, Plan, ProjectType, Service } from "../../shared/plan.js";
+import { PLATFORMS, type Explanation, type Plan, type ProjectType, type Readiness, type Service } from "../../shared/plan.js";
 import { enabledPlatforms } from "./config.js";
+import { DOCKERFILE_PATH, generateDockerfile } from "./dockerfile.js";
 import type { AppCandidate, Evidence } from "./evidence.js";
 import type { ScanResult } from "./scan.js";
 
@@ -14,6 +15,7 @@ export type PlanInput = {
   needsReview: boolean;
   analysis: Plan["analysis"];
   explanation?: Explanation;
+  readiness?: Readiness;
 };
 
 export const DATABASE_NAMES = { postgres: "Postgres", mysql: "MySQL", mongodb: "MongoDB", sqlite: "SQLite" };
@@ -23,6 +25,8 @@ const joinParts = (parts: string[]) =>
   parts.length < 2 ? parts.join("") : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
 
 function toService(app: AppCandidate): Service {
+  const dockerfile = generateDockerfile(app);
+
   return {
     role: app.role,
     platform: app.role === "frontend" ? "vercel" : "render",
@@ -31,6 +35,10 @@ function toService(app: AppCandidate): Service {
     buildCommand: app.buildCommand,
     outputDirectory: app.outputDirectory,
     startCommand: app.startCommand,
+    // Docker only applies when a Dockerfile was really generated.
+    runtime: dockerfile ? "docker" : app.runtime === "docker" ? "python" : app.runtime,
+    ...(app.apiUrlEnvVar ? { apiUrlEnvVar: app.apiUrlEnvVar } : {}),
+    ...(dockerfile ? { dockerfile, dockerfilePath: DOCKERFILE_PATH } : {}),
   };
 }
 
@@ -143,7 +151,9 @@ export function buildPlan(input: PlanInput, evidence: Evidence, withheldSecretFi
     warnings: warnings.map((line) => line.slice(0, 300)).slice(0, 20),
     supported: !needsReview && unavailable.length === 0,
     needsReview,
+    enabledPlatforms: PLATFORMS.filter((name) => enabled.includes(name)),
     ...(input.explanation ? { explanation: input.explanation } : {}),
+    ...(input.readiness ? { readiness: input.readiness } : {}),
     analysis: input.analysis,
   };
 }

@@ -1,4 +1,13 @@
-import { jsonSchemaOf, type AiChat, type AiProvider, type AiReply, type AskOptions, type ToolSpec } from "./provider.js";
+import {
+  jsonSchemaOf,
+  type AiChat,
+  type AiProvider,
+  type AiReply,
+  type AiTextRequest,
+  type AiTextResult,
+  type AskOptions,
+  type ToolSpec,
+} from "./provider.js";
 
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
@@ -40,10 +49,96 @@ export function defaultGenerateContent(): GenerateContent | null {
   };
 }
 
-export function geminiProvider(generate: GenerateContent, model: string): AiProvider {
+// The streaming endpoint sends "data: {json}" lines as the answer is written.
+// Also injected, so tests never reach the network.
+export type StreamGenerateContent = (
+  model: string,
+  body: Record<string, unknown>,
+  onChunk: (chunk: GeminiResponse) => void,
+  signal?: AbortSignal,
+) => Promise<void>;
+
+export function defaultStreamGenerateContent(): StreamGenerateContent | null {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) return null;
+
+  return async (model, body, onChunk, signal) => {
+    const response = await fetch(`${API_BASE}/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+    if (!response.ok) {
+      const message = (await response.text().catch(() => response.statusText)).slice(0, 200);
+      throw new Error(`Gemini returned ${response.status}: ${message}`);
+    }
+    if (!response.body) throw new Error("Gemini returned no stream.");
+
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for await (const piece of response.body as unknown as AsyncIterable<Uint8Array>) {
+      buffer += decoder.decode(piece, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        const line = block.split("\n").find((candidate) => candidate.startsWith("data:"));
+        const payload = line?.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        try {
+          onChunk(JSON.parse(payload) as GeminiResponse);
+        } catch {
+          // A half-written chunk is not worth failing the whole stream over.
+        }
+      }
+    }
+  };
+}
+
+export function geminiProvider(generate: GenerateContent, model: string, stream?: StreamGenerateContent): AiProvider {
   return {
     name: `gemini:${model}`,
     startChat: (system, tools) => new GeminiChat(generate, model, system, tools),
+
+    async streamText(request: AiTextRequest, onDelta): Promise<AiTextResult> {
+      const body = {
+        systemInstruction: { parts: [{ text: request.system }] },
+        contents: [{ role: "user", parts: [{ text: request.prompt }] }],
+        generationConfig: {
+          temperature: 0.2,
+          maxOutputTokens: request.maxOutputTokens,
+          ...thinkingConfig(model, request.thinkingBudget),
+        },
+      };
+
+      const result: AiTextResult = { text: "", inputTokens: 0, outputTokens: 0 };
+      const take = (chunk: GeminiResponse) => {
+        if (chunk.promptFeedback?.blockReason) {
+          throw new Error(`Gemini refused the request (${chunk.promptFeedback.blockReason}).`);
+        }
+        for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
+          if (typeof part.text === "string" && part.text.length > 0) {
+            result.text += part.text;
+            onDelta(part.text);
+          }
+        }
+        const usage = chunk.usageMetadata;
+        if (usage) {
+          result.inputTokens = usage.promptTokenCount ?? result.inputTokens;
+          result.outputTokens = (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0) || result.outputTokens;
+        }
+      };
+
+      if (stream) {
+        await stream(model, body, take, request.signal);
+        return result;
+      }
+
+      // No streaming transport: ask once and hand over the whole answer.
+      take(await generate(model, body));
+      return result;
+    },
   };
 }
 
