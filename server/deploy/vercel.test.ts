@@ -90,13 +90,21 @@ describe("Vercel client", () => {
     ]);
   });
 
-  it("throws VercelApiError on error responses", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({ error: { code: "forbidden", message: "Invalid token." } }),
-        { status: 403 },
-      ),
-    ) as unknown as typeof fetch;
+  it("throws VercelApiError with reconnect guidance on 403 responses", async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ error: { code: "forbidden", message: "Invalid token." } }),
+          { status: 403 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ error: { message: "Scope missing." } }),
+          { status: 403 },
+        ),
+      ) as unknown as typeof fetch;
 
     await expect(
       createDeployment("bad_tok", {
@@ -108,7 +116,19 @@ describe("Vercel client", () => {
       name: "VercelApiError",
       status: 403,
       code: "forbidden",
-      message: "Vercel rejected your credentials. Please sign in again or check your team permissions.",
+      message: "Vercel denied access. Please disconnect your Vercel account and reconnect, making sure to approve access to all projects.",
+    } satisfies Partial<VercelApiError>);
+
+    await expect(
+      createDeployment("limited_tok", {
+        name: "app",
+        files: [{ file: "index.html", data: "PGgxPkhlbGxvPC9oMT4=" }],
+        projectSettings: {},
+      }),
+    ).rejects.toMatchObject({
+      name: "VercelApiError",
+      status: 403,
+      message: "Vercel denied access. Please disconnect your Vercel account and reconnect, making sure to approve access to all projects.",
     } satisfies Partial<VercelApiError>);
   });
 
