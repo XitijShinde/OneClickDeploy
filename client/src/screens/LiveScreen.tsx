@@ -112,6 +112,15 @@ export function LiveScreen({ deployment, plan, onDeployAnother }: Props) {
             </div>
           )}
 
+          {site?.detail.includes("Deployment Protection") && (
+            <p
+              role="note"
+              className="mt-3 rounded-row border border-warn-line bg-warn-bg px-4 py-3 text-sm text-warn-text"
+            >
+              Vercel Deployment Protection is on, so visitors may be asked to sign in. Turn off Deployment Protection in your Vercel project settings to make the site public.
+            </p>
+          )}
+
           {site && server?.url && (
             <div className="mt-3 flex items-center gap-3 rounded-card border border-line bg-surface-1 p-4 pl-5">
               <div className="min-w-0 flex-1">

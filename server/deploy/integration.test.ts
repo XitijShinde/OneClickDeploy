@@ -1,14 +1,18 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import express from "express";
 import session from "express-session";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { decryptString, encryptString, parseEncryptionKey } from "./crypto.js";
-import { createIntegrationRouter, type IntegrationConfig } from "./integration.js";
-import { EncryptedTokenStore } from "./tokenStore.js";
+import { createIntegrationRouter, getValidIntegrationAuth, type IntegrationConfig } from "./integration.js";
+import { EncryptedTokenStore, FileEncryptedTokenStore } from "./tokenStore.js";
 
 const originalFetch = globalThis.fetch;
 const servers: http.Server[] = [];
+const tempDirs: string[] = [];
 
 const testKeyHex = crypto.randomBytes(32).toString("hex");
 const testConfig: IntegrationConfig = {
@@ -21,11 +25,15 @@ const testConfig: IntegrationConfig = {
   allowPastedToken: false,
 };
 
-async function startIntegrationApp(tokenStore: EncryptedTokenStore) {
+async function startIntegrationApp(
+  tokenStore: EncryptedTokenStore,
+  configOverride: Partial<IntegrationConfig> = {},
+) {
+  const config = { ...testConfig, ...configOverride };
   const app = express();
   app.use(
     session({
-      secret: testConfig.cookieSecret,
+      secret: config.cookieSecret,
       resave: false,
       saveUninitialized: false,
       cookie: { httpOnly: true, sameSite: "lax" },
@@ -35,7 +43,7 @@ async function startIntegrationApp(tokenStore: EncryptedTokenStore) {
     "/api",
     createIntegrationRouter({
       tokenStore,
-      getConfig: () => testConfig,
+      getConfig: () => config,
     }),
   );
 
@@ -54,6 +62,9 @@ afterEach(async () => {
   while (servers.length > 0) {
     const s = servers.pop()!;
     await new Promise<void>((resolve) => s.close(() => resolve()));
+  }
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
 });
 
@@ -185,5 +196,108 @@ describe("Vercel Integration routes", () => {
       headers: { Cookie: sessionCookie },
     });
     expect(await meAfter.json()).toEqual({ canConnect: true, connected: false, allowPastedToken: false });
+  });
+
+  it("persists encrypted tokens to disk with 0600 permissions and reloads them", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ocd-token-store-"));
+    tempDirs.push(dir);
+    const file = path.join(dir, "tokens.json");
+    const key = parseEncryptionKey(testKeyHex);
+
+    const store = new FileEncryptedTokenStore(file, key);
+    store.set("sess_1", {
+      accessToken: "vcp_disk_secret",
+      installationId: "icfg_1",
+      teamId: "team_1",
+      expiresAt: 1_900_000_000_000,
+    });
+
+    const raw = fs.readFileSync(file, "utf8");
+    expect(raw).not.toContain("vcp_disk_secret");
+    if (process.platform !== "win32") {
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    }
+
+    const reloaded = new FileEncryptedTokenStore(file, key);
+    expect(reloaded.get("sess_1")).toEqual({
+      accessToken: "vcp_disk_secret",
+      installationId: "icfg_1",
+      teamId: "team_1",
+      expiresAt: 1_900_000_000_000,
+    });
+  });
+
+  it("serializes concurrent token refreshes and deletes tokens when refresh fails", async () => {
+    const key = parseEncryptionKey(testKeyHex);
+    const store = new EncryptedTokenStore(key);
+    store.set("icfg_refresh", {
+      accessToken: "expired_tok",
+      installationId: "icfg_refresh",
+      teamId: "team_1",
+      expiresAt: Date.now() - 1_000,
+    });
+
+    const refreshMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({ access_token: "fresh_tok", expires_in: 3600 }),
+        { status: 200 },
+      ),
+    );
+    globalThis.fetch = refreshMock as unknown as typeof fetch;
+
+    const [a, b] = await Promise.all([
+      getValidIntegrationAuth("icfg_refresh", store, testConfig),
+      getValidIntegrationAuth("icfg_refresh", store, testConfig),
+    ]);
+
+    expect(a).toEqual({ token: "fresh_tok", teamId: "team_1" });
+    expect(b).toEqual({ token: "fresh_tok", teamId: "team_1" });
+    expect(refreshMock).toHaveBeenCalledTimes(1);
+    const form = new URLSearchParams(String((refreshMock.mock.calls[0] as [string, RequestInit])[1].body));
+    expect(form.get("grant_type")).toBe("client_credentials");
+    expect(form.get("installation_id")).toBe("icfg_refresh");
+
+    // Simulate expired token whose refresh fails -> deleted from store.
+    store.set("icfg_refresh", {
+      accessToken: "expired_again",
+      installationId: "icfg_refresh",
+      teamId: null,
+      expiresAt: Date.now() - 1_000,
+    });
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "invalid_grant" }), { status: 401 })) as unknown as typeof fetch;
+
+    expect(await getValidIntegrationAuth("icfg_refresh", store, testConfig)).toBeNull();
+    expect(store.get("icfg_refresh")).toBeUndefined();
+  });
+
+  it("supports developer pasted tokens only when allowPastedToken is enabled", async () => {
+    const key = parseEncryptionKey(testKeyHex);
+    const disabledUrl = await startIntegrationApp(new EncryptedTokenStore(key), { allowPastedToken: false });
+    const forbiddenRes = await originalFetch(`${disabledUrl}/api/integrations/vercel/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "vcp_valid_pasted_token" }),
+    });
+    expect(forbiddenRes.status).toBe(403);
+
+    const store = new EncryptedTokenStore(key);
+    const enabledUrl = await startIntegrationApp(store, { allowPastedToken: true });
+    const badRes = await originalFetch(`${enabledUrl}/api/integrations/vercel/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "short" }),
+    });
+    expect(badRes.status).toBe(400);
+
+    const okRes = await originalFetch(`${enabledUrl}/api/integrations/vercel/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "vcp_valid_pasted_token_123" }),
+    });
+    expect(okRes.status).toBe(200);
+
+    const sessionCookie = (okRes.headers.get("set-cookie") ?? "").split(";")[0];
+    const meRes = await originalFetch(`${enabledUrl}/api/me`, { headers: { Cookie: sessionCookie } });
+    expect(await meRes.json()).toMatchObject({ connected: true, allowPastedToken: true });
   });
 });

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
 import { HomeContext } from "./components/TopBar";
-import { useAnalysis } from "./lib/analysis";
+import { savedProjectId, useAnalysis } from "./lib/analysis";
 import { deploymentIdFromUrl, useDeployment } from "./lib/deployment";
 import { screenOf } from "./lib/screen";
 import { useVercel } from "./lib/vercel";
@@ -17,20 +17,25 @@ const showKit =
   Kit !== null && new URLSearchParams(window.location.search).has("kit");
 
 export default function App() {
-  const { analysis, run, retry, reset, projectId } = useAnalysis();
+  const { analysis, run, resume: resumeAnalysis, retry, reset, projectId } = useAnalysis();
   const {
     deployment,
     start,
     resume,
     reset: resetDeploy,
   } = useDeployment(projectId);
-  const { connection } = useVercel();
+  const { connection, disconnect, savePastedToken } = useVercel();
   const screen = screenOf(analysis, deployment);
 
   useEffect(() => {
     const saved = deploymentIdFromUrl();
-    if (saved) void resume(saved);
-  }, [resume]);
+    if (saved) {
+      void resume(saved);
+      return;
+    }
+    const pendingProject = savedProjectId();
+    if (pendingProject) resumeAnalysis(pendingProject);
+  }, [resume, resumeAnalysis]);
 
   const startOver = () => {
     resetDeploy();
@@ -83,7 +88,14 @@ export default function App() {
           className="flex min-h-0 flex-1 animate-screen flex-col"
         >
           {screen === "upload" && (
-            <UploadScreen error={analysis.error} onFile={run} />
+            <UploadScreen
+              error={analysis.error}
+              connection={connection}
+              onDisconnect={disconnect}
+              onSaveToken={savePastedToken}
+              onOpenDeployment={resume}
+              onFile={run}
+            />
           )}
           {screen === "analyzing" && (
             <AnalyzingScreen
@@ -97,6 +109,8 @@ export default function App() {
               plan={analysis.plan}
               analysis={analysis}
               connection={connection}
+              onDisconnect={disconnect}
+              onSaveToken={savePastedToken}
               onDeploy={start}
               onReset={startOver}
             />
