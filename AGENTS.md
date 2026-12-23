@@ -206,7 +206,14 @@ Done:
   the stream reader accepts `
 ` line endings. Verified live: streamed
   explanation and enrichment both work
-- 255 passing tests, 1 skipped on Windows (symlinks)
+- Wired `VercelStatus` (Connect/Disconnect Vercel and optional pasted-token
+  input) into `UploadScreen` and `ResultsScreen`, added `GET /api/deployments`
+  with a "Recent deploys" popover on `UploadScreen`, added per-session
+  deployment ownership checks (`ownerKey` on `DeploymentSchema`) + atomic
+  `0o600` record persistence + `?checkReachable=true`, added a Deployment
+  Protection warning banner on `LiveScreen`, and updated Vercel 403 error
+  messages to advise reconnecting with access to all projects
+- 262 passing tests
 
 Not done:
 - "Connect Vercel" sign-in has only been tested with mocks: it needs a Vercel

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import express, { Router, type Request } from "express";
@@ -8,6 +9,7 @@ import { readIntegrationConfigFromEnv, type IntegrationConfig } from "./integrat
 import { createDeployRateLimiter, type RateLimitOptions } from "./rateLimit.js";
 import { createDeploymentStore, type DeploymentStore } from "./records.js";
 import type { TokenStore } from "./tokenStore.js";
+import { checkUrlReachable, type ReachabilityResult } from "./vercel.js";
 import { resolveVercelAuth, type VercelAuth } from "./vercelAuth.js";
 
 // Deploying takes minutes, so the POST returns an id straight away and the work
@@ -36,6 +38,31 @@ function readEnvVars(req: Request, allowed: string[]): Record<string, string> | 
     if (value !== "") env[key] = value;
   }
   return env;
+}
+
+function ownerKeysOf(req: Request): string[] | null {
+  if (!req.session) return null;
+  const keys: string[] = [];
+  if (req.session.vercel?.sessionKey) keys.push(req.session.vercel.sessionKey);
+  if (req.session.deployOwnerId) keys.push(req.session.deployOwnerId);
+  return keys;
+}
+
+async function ensureOwnerKey(req: Request): Promise<string | undefined> {
+  if (!req.session) return undefined;
+  if (req.session.vercel?.sessionKey) return req.session.vercel.sessionKey;
+  if (!req.session.deployOwnerId) {
+    req.session.deployOwnerId = crypto.randomUUID();
+    await new Promise<void>((resolve) => req.session.save(() => resolve()));
+  }
+  return req.session.deployOwnerId;
+}
+
+function canAccessDeployment(record: Deployment, req: Request): boolean {
+  const keys = ownerKeysOf(req);
+  if (keys === null) return !record.ownerKey;
+  if (!record.ownerKey) return false;
+  return keys.includes(record.ownerKey);
 }
 
 export function createDeployRouter(
@@ -94,7 +121,8 @@ export function createDeployRouter(
       }
     }
 
-    const record = store.create(id, meta.name);
+    const ownerKey = await ensureOwnerKey(req);
+    const record = store.create(id, meta.name, ownerKey);
     res.status(202).json({ deploymentId: record.id });
 
     // Deliberately not awaited: the reply has already been sent.
@@ -102,20 +130,66 @@ export function createDeployRouter(
     void runDeployment(record.id, { projectDir, projectName: meta.name, plan, cacheDir, envVars, vercel }, store);
   });
 
-  router.get("/deployments/:id", (req, res) => {
+  router.get("/deployments", (req, res) => {
+    const deployments = store
+      .all()
+      .filter((record) => canAccessDeployment(record, req))
+      .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
+      .slice(0, 20)
+      .map((record) => ({
+        id: record.id,
+        projectId: record.projectId,
+        projectName: record.projectName,
+        status: record.status,
+        startedAt: record.startedAt,
+        finishedAt: record.finishedAt,
+        services: record.services.map((service) => ({
+          role: service.role,
+          platform: service.platform,
+          url: service.url,
+        })),
+        ...(record.error ? { error: { message: record.error.message } } : {}),
+      }));
+    res.json({ deployments });
+  });
+
+  router.get("/deployments/:id", async (req, res) => {
     const record = store.get(String(req.params.id));
     if (!record) {
       res.status(404).json({ error: "Deployment not found." });
       return;
     }
-    res.json(record satisfies Deployment);
+    if (!canAccessDeployment(record, req)) {
+      res.status(403).json({ error: "You do not have access to this deployment." });
+      return;
+    }
+
+    let reach: ReachabilityResult | null = null;
+    if (req.query.checkReachable === "true" && record.status === "live") {
+      const liveUrl =
+        record.services.find((service) => service.role === "frontend" && service.url)?.url ??
+        record.services.find((service) => service.url)?.url;
+      if (liveUrl) {
+        reach = await checkUrlReachable(liveUrl);
+      }
+    }
+
+    res.json({
+      ...(record satisfies Deployment),
+      ...(reach ? { reachable: reach.reachable, protectionDetected: reach.protectionDetected } : {}),
+    });
   });
 
   // The same record, followed live. Same event style as the analyzer's stream.
   router.get("/deployments/:id/stream", (req, res) => {
     const id = String(req.params.id);
-    if (!store.get(id)) {
+    const initial = store.get(id);
+    if (!initial) {
       res.status(404).json({ error: "Deployment not found." });
+      return;
+    }
+    if (!canAccessDeployment(initial, req)) {
+      res.status(403).json({ error: "You do not have access to this deployment." });
       return;
     }
 

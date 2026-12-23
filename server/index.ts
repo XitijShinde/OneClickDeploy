@@ -6,7 +6,7 @@ import express from "express";
 import session from "express-session";
 import { analyzerErrorHandler, createAnalyzerRouter } from "./analyzer/routes.js";
 import { startProjectCleanup } from "./deploy/cleanup.js";
-import { createIntegrationRouter } from "./deploy/integration.js";
+import { createIntegrationRouter, readIntegrationConfigFromEnv } from "./deploy/integration.js";
 import { createDeploymentStore } from "./deploy/records.js";
 import { createDeployRouter } from "./deploy/routes.js";
 import { FileEncryptedTokenStore } from "./deploy/tokenStore.js";
@@ -36,7 +36,16 @@ app.get("/api/health", (_req, res) => {
   res.json({ ok: true });
 });
 app.use("/api", createAnalyzerRouter(dataDir));
-app.use("/api", createIntegrationRouter({ tokenStore }));
+app.use(
+  "/api",
+  createIntegrationRouter({
+    tokenStore,
+    getConfig: () => {
+      const envConfig = readIntegrationConfigFromEnv();
+      return { ...envConfig, cookieSecret: envConfig.cookieSecret || sessionSecret };
+    },
+  }),
+);
 app.use("/api", createDeployRouter(dataDir, createDeploymentStore(dataDir), { tokenStore }));
 app.use(analyzerErrorHandler);
 

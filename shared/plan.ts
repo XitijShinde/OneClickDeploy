@@ -244,6 +244,7 @@ export const DeploymentSchema = z.object({
   id: z.string().min(1).max(100),
   projectId: z.string().min(1).max(100),
   projectName: z.string().max(100),
+  ownerKey: z.string().min(1).max(200).optional(),
   status: z.enum(["running", "live", "failed"]),
   events: z.array(DeployEventSchema).max(60),
   services: z.array(DeployedServiceSchema).max(5),
