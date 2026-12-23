@@ -17,6 +17,7 @@ import { AuthCallbackPage } from "./pages/AuthCallbackPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { LoginPage } from "./pages/LoginPage";
 import { ProfilePage } from "./pages/ProfilePage";
+import { ProjectDetailsPage } from "./pages/ProjectDetailsPage";
 import { AnalyzingScreen } from "./screens/AnalyzingScreen";
 import { DeployingScreen } from "./screens/DeployingScreen";
 import { LiveScreen } from "./screens/LiveScreen";
@@ -47,10 +48,25 @@ function DeployWorkspace() {
     resume,
     reset: resetDeploy,
   } = useDeployment(projectId, getAccessToken);
-  const { connection, disconnect, savePastedToken } = useVercel();
+  const vercel = useVercel(getAccessToken, user?.id ?? null);
+  const { connection } = vercel;
   const [resumedAfterLogin, setResumedAfterLogin] = useState(false);
   const claimingRef = useRef(false);
   const screen = screenOf(analysis, deployment);
+
+  // Surface Vercel OAuth cancellation or errors returned from /api/integrations/vercel/callback.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const vercelErr = url.searchParams.get("vercel_error");
+    if (!vercelErr) return;
+    url.searchParams.delete("vercel_error");
+    window.history.replaceState(null, "", url.toString());
+    vercel.setError(
+      vercelErr === "cancelled"
+        ? "Vercel authorization was cancelled. Click Connect Vercel to try again."
+        : "Could not finish connecting your Vercel account. Please try again.",
+    );
+  }, [vercel.setError]);
 
   // Resume a deployment referenced in the URL once authenticated.
   useEffect(() => {
@@ -58,7 +74,7 @@ function DeployWorkspace() {
     if (saved && user && !authLoading) void resume(saved);
   }, [authLoading, resume, user]);
 
-  // After signing in from a pending deploy click, verify ownership via
+  // After signing in or returning from Vercel OAuth, verify ownership via
   // POST /api/projects/:id/claim before restoring ResultsScreen. Never auto-deploys.
   useEffect(() => {
     if (authLoading || !user || deploymentIdFromUrl() || projectId || claimingRef.current) return;
@@ -86,6 +102,7 @@ function DeployWorkspace() {
           );
           return;
         }
+        void vercel.refresh();
         setResumedAfterLogin(true);
         resumeAnalysis(pendingId);
       } catch {
@@ -96,7 +113,7 @@ function DeployWorkspace() {
       }
     };
     void restore();
-  }, [authLoading, getAccessToken, projectId, resumeAnalysis, setAnalysisError, user]);
+  }, [authLoading, getAccessToken, projectId, resumeAnalysis, setAnalysisError, user, vercel.refresh]);
 
   // After a refresh, or coming back from another page, show the last upload
   // again. A pending deploy is handled above, once its owner is checked.
@@ -109,9 +126,16 @@ function DeployWorkspace() {
 
   const startOver = () => {
     setResumedAfterLogin(false);
+    vercel.setError(null);
     clearPendingDeployProject();
     resetDeploy();
     reset();
+  };
+
+  const handleConnectVercel = () => {
+    void vercel.connect(() => {
+      if (projectId) savePendingDeployProject(projectId);
+    });
   };
 
   const handleDeploy = (env: Record<string, string>) => {
@@ -163,7 +187,7 @@ function DeployWorkspace() {
           className="flex min-h-0 flex-1 animate-screen flex-col"
         >
           {screen === "upload" && (
-            <UploadScreen error={analysis.error} onFile={run} hideHeader />
+            <UploadScreen error={vercel.error ?? analysis.error} onFile={run} hideHeader />
           )}
           {screen === "analyzing" && (
             <AnalyzingScreen
@@ -177,8 +201,12 @@ function DeployWorkspace() {
               plan={analysis.plan}
               analysis={analysis}
               connection={connection}
-              onDisconnect={disconnect}
-              onSaveToken={savePastedToken}
+              vercelLoading={vercel.loading}
+              vercelConnecting={vercel.connecting}
+              vercelError={vercel.error}
+              onConnectVercel={handleConnectVercel}
+              onDisconnectVercel={vercel.disconnect}
+              onSaveVercelToken={vercel.savePastedToken}
               resumedAfterLogin={resumedAfterLogin}
               onDeploy={handleDeploy}
               onReset={startOver}
@@ -248,6 +276,16 @@ export default function App() {
           <PageShell>
             <ProtectedRoute>
               <DashboardPage />
+            </ProtectedRoute>
+          </PageShell>
+        }
+      />
+      <Route
+        path="/dashboard/projects/:projectId"
+        element={
+          <PageShell>
+            <ProtectedRoute>
+              <ProjectDetailsPage />
             </ProtectedRoute>
           </PageShell>
         }

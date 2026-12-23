@@ -24,7 +24,8 @@ export type DeploymentStore = {
   addStage(id: string, stage: FriendlyStage): void;
   addDiagnosis(id: string, diagnosis: Diagnosis): void;
   addSummary(id: string, summary: DeploySummary): void;
-  finish(id: string, update: Pick<Deployment, "status" | "services"> & { error?: Deployment["error"] }): void;
+  setPersistence(id: string, update: { historySaved: boolean; persistenceWarning?: string }): void;
+  finish(id: string, update: Pick<Deployment, "status" | "services"> & { error?: Deployment["error"]; historySaved?: boolean; persistenceWarning?: string }): void;
   all(): Deployment[];
 };
 
@@ -107,6 +108,16 @@ export function createDeploymentStore(dataDir: string): DeploymentStore {
       const record = live.get(id) ?? load(id);
       if (!record) return;
       save({ ...record, summaries: [...(record.summaries ?? []), summary].slice(-5) });
+    },
+
+    setPersistence(id, update) {
+      const record = live.get(id) ?? load(id);
+      if (!record) return;
+      save({
+        ...record,
+        historySaved: update.historySaved,
+        ...(update.persistenceWarning ? { persistenceWarning: update.persistenceWarning } : { persistenceWarning: undefined }),
+      });
     },
 
     finish(id, update) {

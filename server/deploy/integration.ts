@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import express, { Router, type Request } from "express";
+import { extractBearerToken, type VerifyTokenFn } from "../auth/middleware.js";
+import { verifySupabaseToken } from "../auth/supabase.js";
 import type { TokenStore } from "./tokenStore.js";
 import { serverVercelToken } from "./vercelAuth.js";
 
@@ -41,6 +43,7 @@ export type IntegrationConfig = {
 export type IntegrationRouterOptions = {
   tokenStore: TokenStore;
   getConfig?: () => IntegrationConfig;
+  verifyToken?: VerifyTokenFn;
 };
 
 type InstallStatePayload = {
@@ -281,6 +284,13 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
     res.clearCookie(STATE_COOKIE_NAME, { path: "/api/integrations/vercel" });
 
     if (typeof req.query.error === "string") {
+      if (req.session) {
+        delete req.session.pendingVercelUserId;
+      }
+      if (req.headers.accept?.includes("text/html")) {
+        res.redirect(`${config.appUrl}/?vercel_error=cancelled`);
+        return;
+      }
       res.status(400).json({ error: "Vercel connection was cancelled or denied." });
       return;
     }
@@ -349,6 +359,10 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
         source: req.query.source ?? null,
       });
       const detail = errBody?.error_description || errBody?.error;
+      if (req.headers.accept?.includes("text/html")) {
+        res.redirect(`${config.appUrl}/?vercel_error=failed`);
+        return;
+      }
       res.status(401).json({
         error: detail
           ? `Could not finish connecting your Vercel account: ${detail}`
@@ -359,6 +373,10 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
 
     const tokenData = (await tokenRes.json()) as AccessTokenResponse;
     if (!tokenData.access_token) {
+      if (req.headers.accept?.includes("text/html")) {
+        res.redirect(`${config.appUrl}/?vercel_error=failed`);
+        return;
+      }
       res.status(401).json({ error: "Vercel did not return an access token." });
       return;
     }
@@ -389,6 +407,10 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
       teamId,
       installationId,
     };
+    if (req.session.pendingVercelUserId) {
+      req.session.vercelOwnerUserId = req.session.pendingVercelUserId;
+      delete req.session.pendingVercelUserId;
+    }
     await new Promise<void>((resolve, reject) => {
       req.session.save((err) => (err ? reject(err) : resolve()));
     });
@@ -398,14 +420,25 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
 
   router.get("/me", async (req, res) => {
     const config = getConfig();
-    const vercel = req.session?.vercel;
-    const pasted =
-      config.allowPastedToken && req.sessionID
-        ? await options.tokenStore.get(pastedTokenKey(req.sessionID))
-        : undefined;
-
     // Whether "Connect Vercel" can work at all on this server.
     const canConnect = Boolean(config.clientId && config.clientSecret && config.slug && config.cookieSecret);
+
+    // If this Vercel session is bound to a OneClick Deploy user, never expose
+    // or reuse it for a different user or an unauthenticated caller.
+    let ownedByAnotherUser = false;
+    if (req.session?.vercelOwnerUserId) {
+      const token = extractBearerToken(req);
+      const authUser = token ? await (options.verifyToken ?? verifySupabaseToken)(token) : null;
+      if (!authUser || authUser.id !== req.session.vercelOwnerUserId) {
+        ownedByAnotherUser = true;
+      }
+    }
+
+    const vercel = ownedByAnotherUser ? undefined : req.session?.vercel;
+    const pasted =
+      !ownedByAnotherUser && config.allowPastedToken && req.sessionID
+        ? await options.tokenStore.get(pastedTokenKey(req.sessionID))
+        : undefined;
 
     if (!vercel && !pasted) {
       const serverToken = Boolean(serverVercelToken());

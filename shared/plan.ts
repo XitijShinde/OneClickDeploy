@@ -295,6 +295,9 @@ export const DeploymentSchema = z.object({
   stages: z.array(FriendlyStageSchema).max(60).optional(),
   diagnoses: z.array(DiagnosisSchema).max(5).optional(),
   summaries: z.array(DeploySummarySchema).max(5).optional(),
+  // Phase 2 persistent database tracking. True only after DB writes succeed.
+  historySaved: z.boolean().optional(),
+  persistenceWarning: z.string().max(400).optional(),
 });
 
 export type LogLine = z.infer<typeof LogLineSchema>;

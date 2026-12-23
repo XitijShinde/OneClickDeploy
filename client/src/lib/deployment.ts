@@ -39,6 +39,8 @@ export type DeploymentState = {
   finishedAt: number | null;
   services: ServiceDeploy[];
   error: string | null;
+  historySaved?: boolean;
+  persistenceWarning?: string;
 };
 
 const EMPTY: DeploymentState = { phase: "idle", deploymentId: null, projectName: null, startedAt: null, finishedAt: null, services: [], error: null };
@@ -221,13 +223,20 @@ export function useDeployment(
           return;
         }
         if (eventName === "deploy_done") {
-          const data = JSON.parse(rawData) as { status: "live" | "failed"; error: { message: string } | null };
+          const data = JSON.parse(rawData) as {
+            status: "live" | "failed";
+            error: { message: string } | null;
+            historySaved?: boolean;
+            persistenceWarning?: string;
+          };
           finishedRef.current = true;
           setState((current) => ({
             ...current,
             phase: data.status,
             finishedAt: current.finishedAt ?? Date.now(),
             error: data.error?.message ?? null,
+            ...(data.historySaved !== undefined ? { historySaved: data.historySaved } : {}),
+            ...(data.persistenceWarning ? { persistenceWarning: data.persistenceWarning } : {}),
           }));
           closeStream();
         }
@@ -312,7 +321,12 @@ export function useDeployment(
           credentials: "same-origin",
           body: JSON.stringify({ env }),
         });
-        const data = (await response.json()) as { deploymentId?: string; error?: string };
+        const data = (await response.json()) as {
+          deploymentId?: string;
+          error?: string;
+          historySaved?: boolean;
+          persistenceWarning?: string;
+        };
 
         if (!response.ok || !data.deploymentId) {
           setState({ ...EMPTY, phase: "failed", error: data.error ?? "We couldn't start the deployment." });
@@ -320,6 +334,13 @@ export function useDeployment(
         }
         setUrlDeployment(data.deploymentId);
         void listen(data.deploymentId, { startedAt: new Date().toISOString() }, token);
+        if (data.historySaved !== undefined || data.persistenceWarning) {
+          setState((current) => ({
+            ...current,
+            ...(data.historySaved !== undefined ? { historySaved: data.historySaved } : {}),
+            ...(data.persistenceWarning ? { persistenceWarning: data.persistenceWarning } : {}),
+          }));
+        }
       } catch {
         setState({ ...EMPTY, phase: "failed", error: "We couldn't reach the server to start the deployment." });
       }

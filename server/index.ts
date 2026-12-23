@@ -7,6 +7,7 @@ import session from "express-session";
 import { analyzerErrorHandler, createAnalyzerRouter } from "./analyzer/routes.js";
 import { createCorsMiddleware } from "./auth/middleware.js";
 import { createAuthRouter } from "./auth/routes.js";
+import { createDashboardRouter } from "./dashboard/routes.js";
 import { startProjectCleanup } from "./deploy/cleanup.js";
 import { createIntegrationRouter, readIntegrationConfigFromEnv } from "./deploy/integration.js";
 import { createDeploymentStore } from "./deploy/records.js";
@@ -39,6 +40,7 @@ app.get("/api/health", (_req, res) => {
   res.json({ ok: true });
 });
 app.use("/api", createAuthRouter(dataDir));
+app.use("/api", createDashboardRouter());
 app.use("/api", createAnalyzerRouter(dataDir));
 app.use(
   "/api",

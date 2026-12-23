@@ -4,7 +4,17 @@ import express, { Router, type Request } from "express";
 import type { DeployEvent, Deployment, Plan } from "../../shared/plan.js";
 import { createRequireAuth, type AuthMiddlewareOptions } from "../auth/middleware.js";
 import { analyzeProject } from "../analyzer/analyze.js";
-import { backendsOf, deployAll, frontendsOf, type DeployAllOptions, type Reporter } from "./deployAll.js";
+import {
+  createSupabaseDashboardRepository,
+  type CreateDeploymentComponentInput,
+  type DashboardRepository,
+} from "../db/repository.js";
+import {
+  inferFramework,
+  inferProjectType,
+  sanitizeSensitiveText,
+} from "../db/status.js";
+import { backendsOf, deployAll, frontendsOf, type ComponentUpdate, type DeployAllOptions, type Reporter } from "./deployAll.js";
 import { readIntegrationConfigFromEnv, type IntegrationConfig } from "./integration.js";
 import { createDeployRateLimiter, type RateLimitOptions } from "./rateLimit.js";
 import { createDeploymentStore, type DeploymentStore } from "./records.js";
@@ -31,7 +41,13 @@ export type DeployRouterOptions = {
   getIntegrationConfig?: () => IntegrationConfig;
   rateLimit?: RateLimitOptions;
   auth?: AuthMiddlewareOptions;
+  dashboardRepo?: DashboardRepository;
 };
+
+const DB_NOT_CONFIGURED_WARNING =
+  "Deployment started, but dashboard history isn't configured on the server yet.";
+const DB_WRITE_FAILED_WARNING =
+  "Your deployment ran normally, but we couldn't save its history to the database.";
 
 // Only the settings the plan asked for are accepted, so a request can't set
 // anything else on the services we create.
@@ -62,6 +78,7 @@ export function createDeployRouter(
 
   const requireAuth = createRequireAuth(options.auth);
   const limiter = createDeployRateLimiter(options.rateLimit);
+  const dashboardRepo = options.dashboardRepo ?? createSupabaseDashboardRepository();
 
   router.post("/projects/:id/deploy", requireAuth, express.json({ limit: "64kb" }), limiter, async (req, res) => {
     const id = String(req.params.id);
@@ -142,11 +159,55 @@ export function createDeployRouter(
     }
 
     const record = store.create(id, meta.name, userId);
-    res.status(202).json({ deploymentId: record.id });
+
+    // Build initial dashboard component rows (Vercel and/or Render) for this deploy.
+    const components: CreateDeploymentComponentInput[] = [
+      ...backendsOf(plan).map(() => ({ provider: "render" as const, componentType: "backend" as const, status: "queued" as const })),
+      ...(frontendsOf(plan).length > 0 && vercel
+        ? [{ provider: "vercel" as const, componentType: "frontend" as const, status: "queued" as const }]
+        : []),
+    ];
+
+    let initialHistorySaved = false;
+    let initialWarning: string | undefined;
+    if (!dashboardRepo.isConfigured()) {
+      initialWarning = DB_NOT_CONFIGURED_WARNING;
+    } else if (components.length > 0) {
+      try {
+        const project = await dashboardRepo.upsertProject({
+          userId,
+          appProjectId: id,
+          name: meta.name,
+          framework: inferFramework(plan),
+          projectType: inferProjectType(plan.services),
+        });
+        await dashboardRepo.createDeploymentRows(userId, project.id, record.id, components);
+        initialHistorySaved = true;
+      } catch {
+        console.error("Dashboard persistence failed while starting deployment.");
+        initialWarning = DB_WRITE_FAILED_WARNING;
+      }
+    }
+
+    store.setPersistence(record.id, {
+      historySaved: initialHistorySaved,
+      ...(initialWarning ? { persistenceWarning: initialWarning } : {}),
+    });
+
+    res.status(202).json({
+      deploymentId: record.id,
+      historySaved: initialHistorySaved,
+      ...(initialWarning ? { persistenceWarning: initialWarning } : {}),
+    });
 
     // Deliberately not awaited: the reply has already been sent.
     const cacheDir = path.join(dataDir, "cache");
-    void runDeployment(record.id, { projectDir, projectName: meta.name, plan, cacheDir, envVars, vercel }, store);
+    void runDeployment(
+      record.id,
+      { projectDir, projectName: meta.name, plan, cacheDir, envVars, vercel },
+      store,
+      initialHistorySaved ? { userId, repo: dashboardRepo, components } : undefined,
+    );
   });
 
   // The signed-in user's own deployments, newest first, without the logs.
@@ -194,8 +255,18 @@ export function createDeployRouter(
       }
     }
 
+    // Always re-sanitize logs on read before sending to the browser.
+    const sanitized: Deployment = record.logs
+      ? {
+          ...record,
+          logs: record.logs.map((line) => ({
+            ...line,
+            text: sanitizeSensitiveText(line.text, [], 500),
+          })),
+        }
+      : record;
     res.json({
-      ...(record satisfies Deployment),
+      ...(sanitized satisfies Deployment),
       ...(reach ? { reachable: reach.reachable, protectionDetected: reach.protectionDetected } : {}),
     });
   });
@@ -254,7 +325,13 @@ export function createDeployRouter(
       sent.summaries = record.summaries?.length ?? 0;
 
       if (record.status !== "running") {
-        send("deploy_done", { status: record.status, services: record.services, error: record.error ?? null });
+        send("deploy_done", {
+          status: record.status,
+          services: record.services,
+          error: record.error ?? null,
+          ...(record.historySaved !== undefined ? { historySaved: record.historySaved } : {}),
+          ...(record.persistenceWarning ? { persistenceWarning: record.persistenceWarning } : {}),
+        });
         stop();
       }
     };
@@ -275,25 +352,115 @@ export function createDeployRouter(
   return router;
 }
 
-/** Runs one deployment, writing everything it learns into the record. */
+type PersistenceContext = {
+  userId: string;
+  repo: DashboardRepository;
+  components: CreateDeploymentComponentInput[];
+};
+
+/** Runs one deployment, writing everything it learns into the record and Supabase. */
 export async function runDeployment(
   deploymentId: string,
   options: Pick<DeployAllOptions, "projectDir" | "projectName" | "plan" | "cacheDir" | "envVars" | "vercel">,
   store: DeploymentStore,
+  persistence?: PersistenceContext,
 ): Promise<void> {
+  const extraSecrets = [
+    ...Object.values(options.envVars ?? {}),
+    ...(options.vercel?.token ? [options.vercel.token] : []),
+  ];
+  const finalized = new Set<string>();
+  let persistenceOk = Boolean(persistence);
+  let persistenceWarning: string | undefined;
+  let queue: Promise<void> = Promise.resolve();
+
+  const enqueueUpdate = (update: ComponentUpdate) => {
+    if (!persistence) return;
+    if (update.status === "live" || update.status === "failed" || update.status === "cancelled") {
+      finalized.add(`${update.provider}:${update.componentType}`);
+    }
+    queue = queue.then(async () => {
+      try {
+        await persistence.repo.updateComponentDeployment(
+          persistence.userId,
+          deploymentId,
+          update.provider,
+          update.componentType,
+          {
+            status: update.status,
+            providerDeploymentId: update.providerDeploymentId,
+            providerResourceId: update.providerResourceId,
+            liveUrl: update.liveUrl,
+            errorSummary: update.errorSummary,
+            completedAt: update.completedAt,
+            extraSecrets,
+          },
+        );
+      } catch {
+        console.error("Dashboard persistence update failed.");
+        persistenceOk = false;
+        persistenceWarning = DB_WRITE_FAILED_WARNING;
+      }
+    });
+  };
+
+  const finalizeRemaining = (fallbackError: string) => {
+    if (!persistence) return;
+    for (const component of persistence.components) {
+      const key = `${component.provider}:${component.componentType}`;
+      if (!finalized.has(key)) {
+        enqueueUpdate({
+          provider: component.provider,
+          componentType: component.componentType,
+          status: "failed",
+          errorSummary: fallbackError,
+          completedAt: new Date().toISOString(),
+        });
+      }
+    }
+  };
+
   const onEvent = (event: DeployEvent) => store.addEvent(deploymentId, event);
   const reporter: Reporter = {
     onLogs: (lines) => store.addLogs(deploymentId, lines),
     onStage: (stage) => store.addStage(deploymentId, stage),
     onDiagnosis: (diagnosis) => store.addDiagnosis(deploymentId, diagnosis),
     onSummary: (summary) => store.addSummary(deploymentId, summary),
+    onComponentUpdate: enqueueUpdate,
   };
 
   try {
     const result = await deployAll(options, onEvent, reporter);
-    store.finish(deploymentId, { status: result.status, services: result.services, error: result.error });
+    finalizeRemaining(result.error?.message ?? "Deployment ended before this component completed.");
+    await queue;
+    const persistenceFields = persistence
+      ? {
+          historySaved: persistenceOk,
+          ...(persistenceOk ? {} : { persistenceWarning: persistenceWarning ?? DB_WRITE_FAILED_WARNING }),
+        }
+      : {};
+    // Note: DB persistence failures NEVER turn a live hosting deployment into failed.
+    store.finish(deploymentId, {
+      status: result.status,
+      services: result.services,
+      error: result.error,
+      ...persistenceFields,
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "The deployment stopped unexpectedly.";
-    store.finish(deploymentId, { status: "failed", services: [], error: { message: message.slice(0, 600), logs: [] } });
+    finalizeRemaining(message);
+    await queue;
+    const persistenceFields = persistence
+      ? {
+          historySaved: persistenceOk,
+          ...(persistenceOk ? {} : { persistenceWarning: persistenceWarning ?? DB_WRITE_FAILED_WARNING }),
+        }
+      : {};
+    store.finish(deploymentId, {
+      status: "failed",
+      services: [],
+      error: { message: message.slice(0, 600), logs: [] },
+      ...persistenceFields,
+    });
   }
 }

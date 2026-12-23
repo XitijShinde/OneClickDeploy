@@ -46,8 +46,12 @@ type Props = {
   plan: Plan;
   analysis: Analysis;
   connection: VercelConnection;
-  onDisconnect?: () => void;
-  onSaveToken?: (token: string) => Promise<string | null>;
+  vercelLoading?: boolean;
+  vercelConnecting?: boolean;
+  vercelError?: string | null;
+  onConnectVercel?: () => void;
+  onDisconnectVercel?: () => void;
+  onSaveVercelToken?: (token: string) => Promise<string | null>;
   resumedAfterLogin?: boolean;
   onDeploy: (env: Record<string, string>) => void;
   onReset: () => void;
@@ -63,8 +67,12 @@ export function ResultsScreen({
   plan,
   analysis,
   connection,
-  onDisconnect = () => {},
-  onSaveToken,
+  vercelLoading = false,
+  vercelConnecting = false,
+  vercelError = null,
+  onConnectVercel,
+  onDisconnectVercel = () => {},
+  onSaveVercelToken,
   resumedAfterLogin = false,
   onDeploy,
   onReset,
@@ -97,7 +105,15 @@ export function ResultsScreen({
         actions={
           <>
             {hasDeployableFrontend(plan) && (connection.connected || notReady) && (
-              <VercelStatus connection={connection} onDisconnect={onDisconnect} onSaveToken={onSaveToken} showSetupHint />
+              <VercelStatus
+                connection={connection}
+                loading={vercelLoading}
+                connecting={vercelConnecting}
+                onConnect={onConnectVercel}
+                onDisconnect={onDisconnectVercel}
+                onSaveToken={onSaveVercelToken}
+                showSetupHint
+              />
             )}
             <Button onClick={onReset}>Analyze another</Button>
             <Button look="primary" onClick={startDeploy} disabled={!deploy.canDeploy} title={deploy.reason}>
@@ -114,8 +130,18 @@ export function ResultsScreen({
             className="rounded-row border border-line-strong bg-surface-2 px-4 py-2.5 text-sm text-text"
           >
             {asked.length > 0
-              ? "You're signed in. Please re-enter any environment variable values in the Env variables tab before clicking Deploy — we don't store them across login."
-              : "You're signed in. Review your project details and click Deploy when you're ready."}
+              ? "Please re-enter any environment variable values in the Env variables tab before clicking Deploy — we don't store them across redirects."
+              : connection.connected
+                ? "Vercel is connected. Review your project details and click Deploy when you're ready."
+                : "You're signed in. Review your project details and click Deploy when you're ready."}
+          </p>
+        )}
+        {vercelError && (
+          <p
+            role="alert"
+            className="rounded-row border border-bad-line bg-bad-bg px-4 py-2.5 text-sm text-bad-text"
+          >
+            {vercelError}
           </p>
         )}
         {!notReady && needsVercelSignIn && (
@@ -124,9 +150,18 @@ export function ResultsScreen({
             className="flex flex-wrap items-center justify-between gap-3 rounded-row border border-warn-line bg-warn-bg px-4 py-2.5 text-sm text-warn-text"
           >
             <span>
-              {deploy.reason ?? "Connect your Vercel account to deploy the website alongside your backend."}
+              {deploy.reason ??
+                "Connect your Vercel account to deploy the website alongside your backend."}
             </span>
-            <VercelStatus connection={connection} onDisconnect={onDisconnect} onSaveToken={onSaveToken} showSetupHint />
+            <VercelStatus
+              connection={connection}
+              loading={vercelLoading}
+              connecting={vercelConnecting}
+              onConnect={onConnectVercel}
+              onDisconnect={onDisconnectVercel}
+              onSaveToken={onSaveVercelToken}
+              showSetupHint
+            />
           </div>
         )}
         {deploy.reason && !notReady && !needsVercelSignIn && (
