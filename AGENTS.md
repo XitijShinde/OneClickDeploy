@@ -265,7 +265,14 @@ Done:
     keys, with a "free on Neon / Atlas" hint. Prisma's `env("...")` names in
     `schema.prisma` are now collected
   - Fixtures: `db-sqlite-data` (made-up users only), `db-postgres-prisma`
-- 295 passing tests, 1 skipped on Windows (symlinks)
+- 301 passing tests, 1 skipped on Windows (symlinks)
+- Wired `VercelStatus` (Connect/Disconnect Vercel and optional pasted-token
+  input) into `UploadScreen` and `ResultsScreen`, added `GET /api/deployments`
+  with a "Recent deploys" popover on `UploadScreen`, added per-session
+  deployment ownership checks (`ownerKey` on `DeploymentSchema`) + atomic
+  `0o600` record persistence + `?checkReachable=true`, added a Deployment
+  Protection warning banner on `LiveScreen`, and updated Vercel 403 error
+  messages to advise reconnecting with access to all projects
 
 Not done:
 - "Connect Vercel" sign-in has only been tested with mocks: it needs a Vercel

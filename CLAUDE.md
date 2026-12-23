@@ -271,7 +271,7 @@ Done:
     keys, with a "free on Neon / Atlas" hint. Prisma's `env("...")` names in
     `schema.prisma` are now collected
   - Fixtures: `db-sqlite-data` (made-up users only), `db-postgres-prisma`
-- 295 passing tests, 1 skipped on Windows (symlinks)
+- 301 passing tests, 1 skipped on Windows (symlinks)
 
 Not done:
 - "Connect Vercel" sign-in has only been tested with mocks: it needs a Vercel

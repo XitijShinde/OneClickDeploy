@@ -109,6 +109,7 @@ export function friendlyVercelError(
 ): string {
   switch (code) {
     case "forbidden":
+      return "Vercel denied access. Please disconnect your Vercel account and reconnect, making sure to approve access to all projects.";
     case "unauthorized":
       return "Vercel rejected your credentials. Please sign in again or check your team permissions.";
     case "invalid_team_id":
@@ -129,7 +130,7 @@ export function friendlyVercelError(
     return "Your Vercel sign-in is no longer valid. Please sign in again.";
   }
   if (status === 403) {
-    return rawMessage || "You do not have permission to perform this action on Vercel.";
+    return "Vercel denied access. Please disconnect your Vercel account and reconnect, making sure to approve access to all projects.";
   }
   if (status === 429) {
     return rawMessage || "Vercel rate limit reached. Please wait a moment and try again.";

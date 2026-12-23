@@ -8,6 +8,7 @@ export type VercelConnection = {
   accountName?: string;
   serverToken?: boolean; // Using the server's own account, so nothing to disconnect.
   canConnect?: boolean; // False when the server has no Vercel integration set up.
+  allowPastedToken?: boolean;
 };
 
 export function useVercel() {
@@ -31,5 +32,26 @@ export function useVercel() {
     await refresh();
   }, [refresh]);
 
-  return { connection, disconnect };
+  const savePastedToken = useCallback(
+    async (token: string): Promise<string | null> => {
+      try {
+        const response = await fetch("/api/integrations/vercel/token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        if (!response.ok) {
+          const data = (await response.json().catch(() => null)) as { error?: string } | null;
+          return data?.error ?? "Could not save Vercel token.";
+        }
+        await refresh();
+        return null;
+      } catch {
+        return "Could not reach the server to save your token.";
+      }
+    },
+    [refresh],
+  );
+
+  return { connection, disconnect, savePastedToken };
 }

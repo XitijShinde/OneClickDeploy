@@ -6,6 +6,24 @@ import type { Plan, Readiness } from "../../../shared/plan";
 
 const MAX_BYTES = 100 * 1024 * 1024;
 const OFFLINE = "The server can't be reached. Start it with npm run dev, then try again.";
+const PENDING_PROJECT_KEY = "ocd_project_id";
+
+export function savedProjectId(): string | null {
+  try {
+    return window.sessionStorage.getItem(PENDING_PROJECT_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function setSavedProjectId(id: string | null) {
+  try {
+    if (id) window.sessionStorage.setItem(PENDING_PROJECT_KEY, id);
+    else window.sessionStorage.removeItem(PENDING_PROJECT_KEY);
+  } catch {
+    // Ignore storage errors in restricted browsing modes.
+  }
+}
 
 export type Step = { stage: string; status: "running" | "done"; detail?: string };
 
@@ -78,7 +96,7 @@ export function useAnalysis() {
   }, []);
 
   const listen = useCallback(
-    (projectId: string) => {
+    (projectId: string, silentOnError = false) => {
       close();
       const source = new EventSource(`/api/projects/${projectId}/analyze/stream`);
       sourceRef.current = source;
@@ -127,6 +145,12 @@ export function useAnalysis() {
         const sent = read<{ message: string }>(event);
         if (finished) return; // The server closed the stream after the plan, which is normal.
         close();
+        if (silentOnError) {
+          setSavedProjectId(null);
+          projectRef.current = null;
+          setAnalysis(EMPTY);
+          return;
+        }
         setAnalysis((current) => ({
           ...current,
           phase: "error",
@@ -160,6 +184,7 @@ export function useAnalysis() {
       try {
         const projectId = await uploadZip(file, controller.signal);
         projectRef.current = projectId;
+        setSavedProjectId(projectId);
         setAnalysis((current) => ({ ...current, phase: "streaming" }));
         listen(projectId);
       } catch (error) {
@@ -170,6 +195,16 @@ export function useAnalysis() {
           error: error instanceof Error ? error.message : "The upload failed. Try again.",
         }));
       }
+    },
+    [listen],
+  );
+
+  // Restores a previously uploaded project (for example after OAuth sign-in).
+  const resume = useCallback(
+    (projectId: string) => {
+      projectRef.current = projectId;
+      setAnalysis({ ...EMPTY, phase: "streaming", fileName: "your project", startedAt: Date.now() });
+      listen(projectId, true);
     },
     [listen],
   );
@@ -190,9 +225,10 @@ export function useAnalysis() {
     uploadRef.current = null;
     close();
     projectRef.current = null;
+    setSavedProjectId(null);
     setAnalysis(EMPTY);
   }, [close]);
 
   // The deploy screen needs the id to start a deployment for this upload.
-  return { analysis, run, retry, reset, projectId: projectRef.current };
+  return { analysis, run, resume, retry, reset, projectId: projectRef.current };
 }
