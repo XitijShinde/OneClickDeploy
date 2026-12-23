@@ -103,7 +103,7 @@ export function isPlatformEnvVar(name: string): boolean {
 }
 
 export function enabledPlatforms(): string[] {
-  return (process.env.ENABLED_PLATFORMS ?? "vercel")
+  return (process.env.ENABLED_PLATFORMS ?? "vercel,render")
     .split(",")
     .map((p) => p.trim().toLowerCase())
     .filter(Boolean);
