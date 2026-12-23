@@ -14,6 +14,64 @@ type Case = {
 };
 
 const CASES: Case[] = [
+  // AI and machine learning failures.
+  {
+    id: "chroma-sqlite",
+    log: [
+      '  File "/opt/render/project/src/app.py", line 3, in <module>',
+      "    import chromadb",
+      "RuntimeError: Your system has an unsupported version of sqlite3. Chroma requires sqlite3 >= 3.35.0.",
+      "==> Exited with status 1",
+    ],
+    fixMentions: "pysqlite3-binary",
+  },
+  {
+    id: "libgl-missing",
+    log: [
+      '  File "/opt/render/project/src/detect.py", line 2, in <module>',
+      "    import cv2",
+      "ImportError: libGL.so.1: cannot open shared object file: No such file or directory",
+    ],
+    fixMentions: "opencv-python-headless",
+    file: "detect.py",
+    line: 2,
+  },
+  {
+    id: "disk-full",
+    log: ["Collecting torch==2.3.0", "ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device", "==> Build failed"],
+    fixMentions: "whl/cpu",
+  },
+  {
+    id: "gradio-local",
+    log: ["* Running on local URL:  http://127.0.0.1:7860", "==> No open ports detected, continuing to scan..."],
+    fixMentions: "0.0.0.0",
+  },
+  {
+    id: "model-file-missing",
+    log: [
+      '  File "/opt/render/project/src/main.py", line 7, in <module>',
+      '    model = joblib.load("models/model.pkl")',
+      "FileNotFoundError: [Errno 2] No such file or directory: 'models/model.pkl'",
+    ],
+    fixMentions: "Hugging Face",
+    file: "main.py",
+    line: 7,
+  },
+  {
+    id: "llm-auth",
+    log: [
+      '  File "/opt/render/project/src/app.py", line 21, in chat',
+      "openai.AuthenticationError: Error code: 401 - {'error': {'message': 'Incorrect API key provided', 'code': 'invalid_api_key'}}",
+    ],
+    fixMentions: "OPENAI_API_KEY",
+    file: "app.py",
+    line: 21,
+  },
+  {
+    id: "llm-quota",
+    log: ["openai.RateLimitError: Error code: 429 - {'error': {'code': 'insufficient_quota'}}"],
+    fixMentions: "Groq or Gemini",
+  },
   {
     id: "python-module-missing",
     log: [

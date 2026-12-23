@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { Diagnosis, Plan } from "../../../shared/plan.js";
 import { isReadable } from "../../analyzer/ai/context.js";
 import { defaultProvider, type AiProvider } from "../../analyzer/ai/index.js";
-import { LIMITS } from "../../analyzer/config.js";
+import { LIMITS, isDataFile } from "../../analyzer/config.js";
 import { redactSecrets } from "../../analyzer/redact.js";
 import { scanProject, type ScanResult } from "../../analyzer/scan.js";
 import { matchKnownError, projectPath, type KnownError } from "./known-errors.js";
@@ -69,6 +69,7 @@ function filesNamedInLog(lines: string[], known: KnownError | null): { file: str
 }
 
 function readSnippet(scan: ScanResult, file: string, line?: number): string {
+  if (isDataFile(file)) return ""; // A database file's rows never go to the AI.
   const all = fs.readFileSync(path.join(scan.root, file), "utf8").split("\n");
   const size = LIMITS.diagnosisSnippetLines;
   const start = line ? Math.max(0, line - Math.ceil(size / 2)) : 0;

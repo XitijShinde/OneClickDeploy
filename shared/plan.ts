@@ -41,6 +41,26 @@ export const ServiceSchema = z.object({
   // The text is kept so the user can read what we generated.
   dockerfile: z.string().max(4000).optional(),
   dockerfilePath: z.string().max(200).optional(),
+
+  // From the project's render.yaml. Only the rules set these; an AI answer
+  // never can (recommend.ts strips them).
+  healthCheckPath: z.string().max(200).optional(),
+  // Non-secret settings written in render.yaml, such as PYTHON_VERSION.
+  fixedEnv: z.array(z.object({ key: z.string().max(100), value: z.string().max(500) })).max(20).optional(),
+});
+
+// What kind of AI or ML project this is, found by the rules from its
+// dependencies and files. Optional, so older plans still parse.
+export const AI_KINDS = ["chatbot", "rag", "agents", "ml", "vision"] as const;
+export const AiProfileSchema = z.object({
+  label: shortText, // For example "Chatbot using Groq".
+  kinds: z.array(z.enum(AI_KINDS)).max(AI_KINDS.length),
+  providers: z.array(z.string().max(40)).max(10), // OpenAI, Gemini, Groq...
+  frameworks: z.array(z.string().max(40)).max(10), // LangChain, LlamaIndex, CrewAI...
+  vectorStores: z.array(z.string().max(40)).max(10), // FAISS, Chroma, Pinecone...
+  mlLibraries: z.array(z.string().max(40)).max(15), // scikit-learn, PyTorch...
+  heavy: z.array(z.string().max(40)).max(15), // Too big for a free 512 MB service.
+  modelFiles: z.array(filePath).max(10),
 });
 
 // The project explanation. Optional, because it is only built when asked for.
@@ -123,6 +143,16 @@ export const PlanSchema = z.object({
   explanation: ExplanationSchema.optional(),
   readiness: ReadinessSchema.optional(),
 
+  aiProfile: AiProfileSchema.optional(),
+  // Settings that must be typed before Deploy is allowed: AI provider keys
+  // and render.yaml's "sync: false" secrets.
+  mustSetEnvVars: z.array(z.string().max(100)).max(30).optional(),
+  // render.yaml's "generateValue: true" settings, filled with a random value
+  // at deploy time, so the user is never asked for them.
+  generatedEnvVars: z.array(z.string().max(100)).max(30).optional(),
+  // A Render Blueprint for the backend, offered as a download.
+  renderYaml: z.string().max(8000).optional(),
+
   analysis: z.object({
     // "rules+claude" is kept so older saved plans still load.
     source: z.enum(["rules", "rules+claude", "rules+ai"]),
@@ -138,6 +168,7 @@ export type Plan = z.infer<typeof PlanSchema>;
 export type Service = z.infer<typeof ServiceSchema>;
 export type Explanation = z.infer<typeof ExplanationSchema>;
 export type Finding = z.infer<typeof FindingSchema>;
+export type AiProfile = z.infer<typeof AiProfileSchema>;
 export type Readiness = z.infer<typeof ReadinessSchema>;
 export type ProjectType = (typeof PROJECT_TYPES)[number];
 export type Platform = (typeof PLATFORMS)[number];

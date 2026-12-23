@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AiSubmissionSchema, type AiSubmission } from "../../../shared/plan.js";
+import { AiSubmissionSchema, type AiSubmission, type Service } from "../../../shared/plan.js";
 import { validateService } from "../commands.js";
 import { LIMITS } from "../config.js";
 import { selectKeyFiles, type Evidence } from "../evidence.js";
@@ -71,6 +71,18 @@ ${JSON.stringify({
 Summarize this project and choose where to deploy it. Call ${SUBMIT_TOOL}, or call ${REQUEST_TOOL} only if you need specific files.`;
 }
 
+// The AI may choose folders and allowed commands, nothing else. Fields that
+// decide what gets built or installed (a Dockerfile, the runtime, settings
+// from render.yaml) only ever come from the rules.
+const PYTHON_COMMAND = /\b(pip|python3?|gunicorn|uvicorn|streamlit|flask)\b/;
+
+export function fromAi(service: Service): Service {
+  const { dockerfile, dockerfilePath, fixedEnv, healthCheckPath, runtime, ...plain } = service;
+  if (plain.role !== "backend") return plain;
+  const commands = [plain.installCommand, plain.buildCommand, plain.startCommand].join(" ");
+  return { ...plain, runtime: PYTHON_COMMAND.test(commands) ? "python" : "node" };
+}
+
 export async function askAi(
   scan: ScanResult,
   evidence: Evidence,
@@ -113,7 +125,7 @@ export async function askAi(
         result.problems.push(...problems);
         return result;
       }
-      result.submission = parsed.data;
+      result.submission = { ...parsed.data, services: parsed.data.services.map(fromAi) };
       return result;
     }
 

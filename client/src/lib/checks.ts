@@ -1,6 +1,6 @@
 import type { Finding } from "../../../shared/plan";
 
-// The server's 13 readiness checks (server/analyzer/readiness/checks/index.ts),
+// The server's 19 readiness checks (server/analyzer/readiness/checks/index.ts),
 // named for a beginner. A check with no finding passed. Keep this list in step
 // with the server: a new server check only shows here once it is added.
 export const CHECK_NAMES: Record<string, string> = {
@@ -17,6 +17,12 @@ export const CHECK_NAMES: Record<string, string> = {
   "local-storage": "Nothing saved to a disk that gets wiped",
   "large-files": "No files too large to deploy",
   "frontend-api-url": "The page can find the backend",
+  "hardcoded-secret": "No API keys written in the code",
+  "browser-ai-key": "AI keys stay off the website",
+  "heavy-ml": "Fits the free plan's 512 MB",
+  "vector-store-disk": "Search index isn't lost on restart",
+  "gradio-port": "Gradio listens on the right port",
+  "database-file": "No database data copied to the server",
 };
 
 export function passedChecks(findings: Finding[]): string[] {

@@ -44,12 +44,38 @@ export function automaticSettings(plan: Plan): string[] {
 
 export function settingsToAsk(plan: Plan): string[] {
   const auto = automaticSettings(plan);
-  return plan.requiredEnvVars.filter((name) => !auto.includes(name));
+  const generated = plan.generatedEnvVars ?? [];
+  return plan.requiredEnvVars.filter((name) => !auto.includes(name) && !generated.includes(name));
+}
+
+// Names built into the website's code, which every visitor can read.
+export const isPublicSetting = (name: string) => /^(VITE_|NEXT_PUBLIC_|REACT_APP_|PUBLIC_)/.test(name);
+
+/** Where to get a free database for this plan's settings, or null. */
+export function databaseHint(plan: Plan): string | null {
+  if (plan.databaseType === "postgres") return "Create a free Postgres database on Neon (neon.tech) and paste its connection string.";
+  if (plan.databaseType === "mongodb") return "Create a free cluster on MongoDB Atlas and paste its connection string.";
+  if (plan.databaseType === "mysql") return "Create a MySQL database with a hosted provider and paste its connection details.";
+  return null;
+}
+
+// Mirrors the server's rule in analyzer/rules.ts (databaseSettings).
+export const isDatabaseSetting = (name: string) =>
+  /(^|_)(DATABASE|DB|MONGO|MONGODB|POSTGRES|POSTGRESQL|PG|MYSQL)_(URL|URI|CONNECTION_STRING|CONN_STRING|DSN|HOST|USER|USERNAME|PASSWORD|PASS|NAME)$/.test(name);
+
+/** Required settings (AI keys, database settings, render.yaml secrets) that are still blank. */
+export function missingRequired(plan: Plan, values: Record<string, string>): string[] {
+  return (plan.mustSetEnvVars ?? []).filter((name) => !values[name]?.trim());
+}
+
+/** Plain settings from render.yaml, such as PYTHON_VERSION, set for the user. */
+export function fixedSettings(plan: Plan): { key: string; value: string }[] {
+  return plan.services.flatMap((service) => service.fixedEnv ?? []);
 }
 
 export type DeployPlan = { backend: boolean; website: boolean; label: string; canDeploy: boolean; reason?: string };
 
-export function deployPlanOf(plan: Plan, vercelConnected: boolean): DeployPlan {
+export function deployPlanOf(plan: Plan, vercelConnected: boolean, missing: string[] = []): DeployPlan {
   const backend = hasDeployableBackend(plan);
   const hasFrontend = hasDeployableFrontend(plan);
   const website = hasFrontend && vercelConnected;
@@ -62,7 +88,9 @@ export function deployPlanOf(plan: Plan, vercelConnected: boolean): DeployPlan {
       ? "We can't deploy every part of this project yet."
       : !backend && !website
         ? "Connect your Vercel account to deploy this website."
-        : undefined;
+        : missing.length > 0
+          ? `Type a value for ${missing.join(", ")} in Env variables first. The app can't start without ${missing.length === 1 ? "it" : "them"}.`
+          : undefined;
   return { backend, website, label, canDeploy: !reason, reason };
 }
 
@@ -74,4 +102,15 @@ export function estimateMinutes(deploy: DeployPlan): number {
 export function analyzedFiles(plan: Plan): number | null {
   const line = plan.evidence.find((item) => /^Scanned \d+ files/.test(item));
   return line ? Number(line.match(/\d+/)![0]) : null;
+}
+
+/** Saves the plan's render.yaml through the browser's normal download. */
+export function downloadRenderYaml(plan: Plan): void {
+  if (!plan.renderYaml) return;
+  const url = URL.createObjectURL(new Blob([plan.renderYaml], { type: "text/yaml" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "render.yaml";
+  link.click();
+  URL.revokeObjectURL(url);
 }

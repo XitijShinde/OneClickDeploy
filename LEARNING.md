@@ -5,6 +5,61 @@ a demo. Newest layer first.
 
 ---
 
+## AI and ML projects, and render.yaml
+
+**The problem.** Students build chatbots, RAG apps and ML models, and these fail
+on a free host in ways a normal web app doesn't: the model needs more than
+512 MB, the search index is wiped on restart, the API key ends up in the
+website, or Gradio only listens on the student's own laptop.
+
+**What each file does.**
+- `server/analyzer/aiStack.ts` reads `requirements.txt`, `package.json` and the
+  imports, and looks each library up in one table (`LIBRARIES`). The result is
+  a label such as "RAG app using LangChain and FAISS". Rules only, 0 tokens.
+- `server/analyzer/readiness/checks/` has five new checks:
+  `hardcoded-secret`, `browser-ai-key`, `heavy-ml`, `vector-store-disk` and
+  `gradio-port`. Same shape as the other 13: file, line, severity, fix.
+- `server/analyzer/blueprint.ts` reads `render.yaml` and writes one for download.
+- `server/deploy/deployAll.ts` adds the render.yaml values and generated secrets
+  to the backend, and gives ML builds 20 minutes.
+
+**Two things worth understanding.**
+
+1. *Follow the file, don't trust it.* A project's `render.yaml` is written by
+   the uploader, so it is untrusted, like the AI's answer. Its start command
+   still has to pass `isAllowedCommand`. A folder outside the project is
+   skipped, `plan: pro` becomes free, and `OPENAI_API_KEY: sk-...` written in
+   the file is ignored and asked for instead. Example: `startCommand: rm -rf /;
+   gunicorn app:app` is dropped and our own command is used.
+
+2. *Public versus private settings.* `VITE_OPENAI_API_KEY` is copied into the
+   website's JavaScript at build time, so every visitor can read it. That is why
+   `browser-ai-key` is a blocker, and why the env tab labels each setting
+   "public · built into the website" or "kept on the server".
+
+**Database files.** A `data.db` or `backup.sql` in the zip is real data, often
+people's emails and password hashes. It is still deployed, because an app may
+need its starting data, but its contents are never put into an AI request
+(`isDataFile` in `config.ts`), and the `database-file` check says so by name and
+size only. For Postgres, MongoDB and MySQL, the address the code reads, such as
+`DATABASE_URL`, must be typed before Deploy: without it, the app would deploy and
+then crash on its first query.
+
+**Why Blueprints are a download, not a deploy.** Render creates Blueprints only
+from its dashboard, CLI or MCP server, not through the REST API we use. So we
+read the file to deploy the web service correctly, and hand the student a
+render.yaml they can use themselves later.
+
+**Explaining this to a judge (3-4 sentences).** "AI projects fail on free hosts
+for predictable reasons: memory, wiped disks, leaked keys and wrong ports. Our
+rules recognise the AI stack from the dependencies and run five extra checks
+before deploying, each pointing at a file and line. If the project has a
+render.yaml we follow it, but every command still passes our allowlist and
+secrets are never read from the file. Every backend also gets a render.yaml to
+download, so the student isn't locked in to our tool."
+
+---
+
 ## The new website design
 
 **Design tokens.** Every colour lives once, in `client/src/index.css`:

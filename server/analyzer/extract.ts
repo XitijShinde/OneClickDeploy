@@ -42,7 +42,12 @@ export function extractZip(zipPath: string, destination: string): ExtractResult 
       withheldSecretFiles.push(name);
       continue;
     }
-    if (entry.header.size > LIMITS.fileBytes) throw new UnsafeZipError(`A file is too large: ${name.slice(0, 100)}`);
+    if (entry.header.size > LIMITS.fileBytes) {
+      const mb = Math.round(LIMITS.fileBytes / (1024 * 1024));
+      throw new UnsafeZipError(
+        `${name.slice(0, 100)} is over ${mb} MB, which is too large to deploy. Host it elsewhere, such as Hugging Face Hub, and download it when the app starts.`,
+      );
+    }
     declaredBytes += entry.header.size;
     kept.push({ entry, name });
   }
