@@ -319,9 +319,17 @@ describe("the deploy routes", () => {
     fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify({ hash: "h", name: fixture, withheldSecretFiles: [] }));
   };
 
+  const testUser = { id: "user-deploy-test", email: "test@example.com", name: "Test", avatarUrl: null, providers: ["email"] };
+  const authHeaders = { Authorization: "Bearer test-token" };
+
   const serve = async (): Promise<{ base: string; close: () => void }> => {
     const app = express();
-    app.use("/api", createDeployRouter(dataDir, createDeploymentStore(dataDir)));
+    app.use(
+      "/api",
+      createDeployRouter(dataDir, createDeploymentStore(dataDir), {
+        auth: { verifyToken: async (token) => (token === "test-token" ? testUser : null) },
+      }),
+    );
     const server = await new Promise<http.Server>((resolve) => {
       const started = app.listen(0, () => resolve(started));
     });
@@ -333,7 +341,10 @@ describe("the deploy routes", () => {
     seed("broken-hardcoded-port");
     const { base, close } = await serve();
     try {
-      const response = await fetch(`${base}/api/projects/${projectId}/deploy`, { method: "POST" });
+      const response = await fetch(`${base}/api/projects/${projectId}/deploy`, {
+        method: "POST",
+        headers: authHeaders,
+      });
       expect(response.status).toBe(400);
       expect((await response.json()).error).toContain("blockers");
     } finally {
@@ -344,10 +355,15 @@ describe("the deploy routes", () => {
   it("404s for a project and a deployment that don't exist", async () => {
     const { base, close } = await serve();
     try {
-      const missingProject = await fetch(`${base}/api/projects/99999999-2222-3333-4444-555555555555/deploy`, { method: "POST" });
+      const missingProject = await fetch(`${base}/api/projects/99999999-2222-3333-4444-555555555555/deploy`, {
+        method: "POST",
+        headers: authHeaders,
+      });
       expect(missingProject.status).toBe(404);
 
-      const missingDeployment = await fetch(`${base}/api/deployments/not-a-real-id`);
+      const missingDeployment = await fetch(`${base}/api/deployments/not-a-real-id`, {
+        headers: authHeaders,
+      });
       expect(missingDeployment.status).toBe(404);
     } finally {
       close();

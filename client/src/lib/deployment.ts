@@ -89,28 +89,72 @@ function setUrlDeployment(id: string | null) {
 const platformOf = (state: DeploymentState, role: ServiceDeploy["role"]) =>
   state.services.find((service) => service.role === role)?.platform ?? (role === "frontend" ? "vercel" : "render");
 
-const parse = <T,>(message: Event) => JSON.parse((message as MessageEvent).data) as T;
+async function readSseStream(
+  response: Response,
+  onEvent: (eventName: string, rawData: string) => void,
+): Promise<void> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Missing response stream");
 
-export function useDeployment(projectId: string | null) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.search(/\r?\n\r?\n/);
+    while (boundary !== -1) {
+      const separatorLength = buffer.slice(boundary).startsWith("\r\n\r\n") ? 4 : 2;
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + separatorLength);
+
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const line of block.split(/\r?\n/)) {
+        if (!line || line.startsWith(":")) continue;
+        if (line.startsWith("event:")) eventName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+      }
+      if (dataLines.length > 0) onEvent(eventName, dataLines.join("\n"));
+
+      boundary = buffer.search(/\r?\n\r?\n/);
+    }
+  }
+}
+
+export function useDeployment(
+  projectId: string | null,
+  getAccessToken: () => Promise<string | null> = async () => null,
+) {
   const [state, setState] = useState<DeploymentState>(EMPTY);
-  const sourceRef = useRef<EventSource | null>(null);
+  const controllerRef = useRef<AbortController | null>(null);
   const finishedRef = useRef(false);
 
   const closeStream = useCallback(() => {
-    sourceRef.current?.close();
-    sourceRef.current = null;
+    controllerRef.current?.abort();
+    controllerRef.current = null;
   }, []);
 
   // Don't leave a stream open when the page moves on.
   useEffect(() => closeStream, [closeStream]);
 
-  /** Opens the stream for a deployment. Everything saved so far is replayed first. */
+  /** Opens an authenticated SSE stream using fetch() so tokens never appear in URLs. */
   const listen = useCallback(
-    (deploymentId: string, record: Pick<Deployment, "startedAt" | "finishedAt"> & { projectName?: string }, replaying = false) => {
+    async (
+      deploymentId: string,
+      record: Pick<Deployment, "startedAt" | "finishedAt"> & { projectName?: string },
+      token: string,
+      replaying = false,
+    ) => {
       closeStream();
       // The saved part of a record arrives in one burst right after connecting.
       const replayUntil = replaying ? Date.now() + 1_500 : 0;
       finishedRef.current = false;
+      const controller = new AbortController();
+      controllerRef.current = controller;
+
       setState({
         ...EMPTY,
         phase: "running",
@@ -120,81 +164,107 @@ export function useDeployment(projectId: string | null) {
         finishedAt: record.finishedAt ? Date.parse(record.finishedAt) : null,
       });
 
-      const source = new EventSource(`/api/deployments/${deploymentId}/stream`);
-      sourceRef.current = source;
-
-      source.addEventListener("deploy_event", (message) => {
-        const event = parse<DeployEvent>(message);
-        setState((current) =>
-          updateService(current, event.role, event.platform, (service) => ({
-            status: statusOf(event),
-            detail: event.detail,
-            waking: event.stage === "waking" ? true : event.stage === "live" ? false : service.waking,
-            url: event.url ?? service.url,
-          })),
-        );
-      });
-
-      source.addEventListener("stage", (message) => {
-        const stage = parse<FriendlyStage>(message);
-        setState((current) => {
-          return updateService(current, stage.service, platformOf(current, stage.service), (service) => ({
-            stage: stage.stage,
-            message: stage.message,
-            stageTimes:
-              Date.now() < replayUntil || service.stageTimes[stage.stage]
-                ? service.stageTimes
-                : { ...service.stageTimes, [stage.stage]: Date.now() },
+      const handleEvent = (eventName: string, rawData: string) => {
+        if (eventName === "deploy_event") {
+          const event = JSON.parse(rawData) as DeployEvent;
+          setState((current) =>
+            updateService(current, event.role, event.platform, (service) => ({
+              status: statusOf(event),
+              detail: event.detail,
+              waking: event.stage === "waking" ? true : event.stage === "live" ? false : service.waking,
+              url: event.url ?? service.url,
+            })),
+          );
+          return;
+        }
+        if (eventName === "stage") {
+          const stage = JSON.parse(rawData) as FriendlyStage;
+          setState((current) =>
+            updateService(current, stage.service, platformOf(current, stage.service), (service) => ({
+              stage: stage.stage,
+              message: stage.message,
+              stageTimes:
+                Date.now() < replayUntil || service.stageTimes[stage.stage]
+                  ? service.stageTimes
+                  : { ...service.stageTimes, [stage.stage]: Date.now() },
+            })),
+          );
+          return;
+        }
+        if (eventName === "log") {
+          const { line } = JSON.parse(rawData) as { service: LogLine["service"]; line: LogLine };
+          setState((current) =>
+            updateService(current, line.service, line.platform, (service) => ({
+              logs: [...service.logs, line].slice(-MAX_LOG_LINES),
+            })),
+          );
+          return;
+        }
+        if (eventName === "diagnosis") {
+          const diagnosis = JSON.parse(rawData) as Diagnosis;
+          setState((current) =>
+            updateService(current, diagnosis.service, platformOf(current, diagnosis.service), () => ({
+              diagnosis,
+              status: "failed",
+            })),
+          );
+          return;
+        }
+        if (eventName === "summary") {
+          const summary = JSON.parse(rawData) as DeploySummary;
+          setState((current) =>
+            updateService(current, summary.service, summary.platform, (service) => ({
+              summary,
+              url: summary.url ?? service.url,
+            })),
+          );
+          return;
+        }
+        if (eventName === "deploy_done") {
+          const data = JSON.parse(rawData) as { status: "live" | "failed"; error: { message: string } | null };
+          finishedRef.current = true;
+          setState((current) => ({
+            ...current,
+            phase: data.status,
+            finishedAt: current.finishedAt ?? Date.now(),
+            error: data.error?.message ?? null,
           }));
+          closeStream();
+        }
+      };
+
+      try {
+        const response = await fetch(`/api/deployments/${encodeURIComponent(deploymentId)}/stream`, {
+          headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
+          credentials: "same-origin",
+          signal: controller.signal,
         });
-      });
+        if (!response.ok) {
+          const body = (await response.json().catch(() => null)) as { error?: string } | null;
+          setState((current) => ({
+            ...current,
+            phase: "failed",
+            error: body?.error ?? "You don't have access to follow this deployment.",
+          }));
+          return;
+        }
 
-      source.addEventListener("log", (message) => {
-        const { line } = parse<{ service: LogLine["service"]; line: LogLine }>(message);
-        setState((current) =>
-          updateService(current, line.service, line.platform, (service) => ({
-            logs: [...service.logs, line].slice(-MAX_LOG_LINES),
-          })),
-        );
-      });
-
-      source.addEventListener("diagnosis", (message) => {
-        const diagnosis = parse<Diagnosis>(message);
-        setState((current) => {
-          return updateService(current, diagnosis.service, platformOf(current, diagnosis.service), () => ({ diagnosis, status: "failed" }));
-        });
-      });
-
-      source.addEventListener("summary", (message) => {
-        const summary = parse<DeploySummary>(message);
-        setState((current) =>
-          updateService(current, summary.service, summary.platform, (service) => ({ summary, url: summary.url ?? service.url })),
-        );
-      });
-
-      source.addEventListener("deploy_done", (message) => {
-        const data = parse<{ status: "live" | "failed"; error: { message: string } | null }>(message);
-        finishedRef.current = true;
-        setState((current) => ({
-          ...current,
-          phase: data.status,
-          finishedAt: current.finishedAt ?? Date.now(),
-          error: data.error?.message ?? null,
-        }));
-        closeStream();
-      });
-
-      // The browser fires this for a dropped connection too, so only treat it
-      // as a failure when the deployment hadn't finished.
-      source.addEventListener("error", () => {
-        if (finishedRef.current) return;
-        closeStream();
+        await readSseStream(response, handleEvent);
+        if (!finishedRef.current && !controller.signal.aborted) {
+          setState((current) => ({
+            ...current,
+            phase: "failed",
+            error: "The connection to the server dropped. Refresh the page to keep following this deploy.",
+          }));
+        }
+      } catch {
+        if (finishedRef.current || controller.signal.aborted) return;
         setState((current) => ({
           ...current,
           phase: "failed",
           error: "The connection to the server dropped. Refresh the page to keep following this deploy.",
         }));
-      });
+      }
     },
     [closeStream],
   );
@@ -202,41 +272,59 @@ export function useDeployment(projectId: string | null) {
   /** Reloads a deployment from its saved record, for example after a refresh. */
   const resume = useCallback(
     async (deploymentId: string) => {
+      const token = await getAccessToken();
+      if (!token) return;
       setState({ ...EMPTY, phase: "starting", deploymentId });
       try {
-        const response = await fetch(`/api/deployments/${encodeURIComponent(deploymentId)}`);
+        const response = await fetch(`/api/deployments/${encodeURIComponent(deploymentId)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          credentials: "same-origin",
+        });
         if (!response.ok) throw new Error("not found");
-        listen(deploymentId, (await response.json()) as Deployment, true);
+        void listen(deploymentId, (await response.json()) as Deployment, token, true);
       } catch {
         setUrlDeployment(null);
         setState(EMPTY);
       }
     },
-    [listen],
+    [getAccessToken, listen],
   );
 
-  const start = useCallback(async (env: Record<string, string> = {}) => {
-    if (!projectId) return;
-    setState({ ...EMPTY, phase: "starting" });
-
-    try {
-      const response = await fetch(`/api/projects/${projectId}/deploy`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ env }),
-      });
-      const data = (await response.json()) as { deploymentId?: string; error?: string };
-
-      if (!response.ok || !data.deploymentId) {
-        setState({ ...EMPTY, phase: "failed", error: data.error ?? "We couldn't start the deployment." });
+  const start = useCallback(
+    async (env: Record<string, string> = {}) => {
+      if (!projectId) return;
+      const token = await getAccessToken();
+      if (!token) {
+        setState({ ...EMPTY, phase: "failed", error: "Please sign in before deploying." });
         return;
       }
-      setUrlDeployment(data.deploymentId);
-      listen(data.deploymentId, { startedAt: new Date().toISOString() });
-    } catch {
-      setState({ ...EMPTY, phase: "failed", error: "We couldn't reach the server to start the deployment." });
-    }
-  }, [projectId, listen]);
+
+      setState({ ...EMPTY, phase: "starting" });
+
+      try {
+        const response = await fetch(`/api/projects/${projectId}/deploy`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          credentials: "same-origin",
+          body: JSON.stringify({ env }),
+        });
+        const data = (await response.json()) as { deploymentId?: string; error?: string };
+
+        if (!response.ok || !data.deploymentId) {
+          setState({ ...EMPTY, phase: "failed", error: data.error ?? "We couldn't start the deployment." });
+          return;
+        }
+        setUrlDeployment(data.deploymentId);
+        void listen(data.deploymentId, { startedAt: new Date().toISOString() }, token);
+      } catch {
+        setState({ ...EMPTY, phase: "failed", error: "We couldn't reach the server to start the deployment." });
+      }
+    },
+    [projectId, getAccessToken, listen],
+  );
 
   const reset = useCallback(() => {
     closeStream();

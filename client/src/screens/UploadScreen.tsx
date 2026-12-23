@@ -5,6 +5,7 @@ import { SAMPLES, loadSample } from "../lib/samples";
 type Props = {
   error: string | null;
   onFile: (file: File) => void;
+  hideHeader?: boolean;
 };
 
 const STEPS = [
@@ -14,7 +15,7 @@ const STEPS = [
   ["Understand", "every log, in plain words"],
 ];
 
-export function UploadScreen({ error, onFile }: Props) {
+export function UploadScreen({ error, onFile, hideHeader = false }: Props) {
   const [sampleError, setSampleError] = useState<string | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
 
@@ -31,9 +32,11 @@ export function UploadScreen({ error, onFile }: Props) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="mx-auto flex w-full max-w-[1200px] items-center px-8 py-5">
-        <Logo />
-      </header>
+      {!hideHeader && (
+        <header className="mx-auto flex w-full max-w-[1200px] items-center px-8 py-5">
+          <Logo />
+        </header>
+      )}
 
       <main className="mx-auto grid w-full max-w-[1200px] flex-1 items-center gap-14 px-8 py-6 lg:grid-cols-[1fr_1fr]">
         <div>

@@ -14,7 +14,13 @@ import { addMissingSummary, streamAnalysis, type StreamEvent, type SummaryOption
 const ANALYZER_VERSION = "5";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-type ProjectMeta = { hash: string; name: string; withheldSecretFiles: string[]; fileCount?: number };
+type ProjectMeta = {
+  hash: string;
+  name: string;
+  withheldSecretFiles: string[];
+  fileCount?: number;
+  ownerUserId?: string;
+};
 
 // Marks a cached plan as saved, like the POST route does.
 function asCached(plan: Plan): Plan {
@@ -87,6 +93,14 @@ export function createAnalyzerRouter(dataDir: string): Router {
         fileCount: extracted.fileCount,
       };
       fs.writeFileSync(path.join(projectDir, "meta.json"), JSON.stringify(meta));
+      if (req.session) {
+        const existing = req.session.uploadedProjectIds ?? [];
+        req.session.uploadedProjectIds = [...existing.filter((item) => item !== id), id].slice(-20);
+        req.session.save(() => {
+          res.status(201).json({ projectId: id });
+        });
+        return;
+      }
       res.status(201).json({ projectId: id });
     } catch (error) {
       fs.rmSync(projectDir, { recursive: true, force: true });

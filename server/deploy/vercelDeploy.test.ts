@@ -202,8 +202,14 @@ describe("the deploy route and Vercel", () => {
     fs.cpSync(path.join(projects, fixture), path.join(dir, "src"), { recursive: true });
     fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify({ hash: "h", name: fixture, withheldSecretFiles: [] }));
 
+    const testUser = { id: "user-vercel-test", email: "test@example.com", name: "Test", avatarUrl: null, providers: ["google"] };
     const app = express();
-    app.use("/api", createDeployRouter(dataDir, createDeploymentStore(dataDir)));
+    app.use(
+      "/api",
+      createDeployRouter(dataDir, createDeploymentStore(dataDir), {
+        auth: { verifyToken: async (token) => (token === "test-token" ? testUser : null) },
+      }),
+    );
     const server = await new Promise<http.Server>((resolve) => {
       const started = app.listen(0, () => resolve(started));
     });
@@ -211,7 +217,7 @@ describe("the deploy route and Vercel", () => {
       const port = (server.address() as { port: number }).port;
       const response = await fetch(`http://127.0.0.1:${port}/api/projects/${projectId}/deploy`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", Authorization: "Bearer test-token" },
         body: JSON.stringify(body ?? {}),
       });
       return { status: response.status, body: await response.json() };

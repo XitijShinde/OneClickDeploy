@@ -78,7 +78,7 @@ export function useAnalysis() {
   }, []);
 
   const listen = useCallback(
-    (projectId: string) => {
+    (projectId: string, silentOnError = false) => {
       close();
       const source = new EventSource(`/api/projects/${projectId}/analyze/stream`);
       sourceRef.current = source;
@@ -127,6 +127,15 @@ export function useAnalysis() {
         const sent = read<{ message: string }>(event);
         if (finished) return; // The server closed the stream after the plan, which is normal.
         close();
+        if (silentOnError) {
+          projectRef.current = null;
+          setAnalysis({
+            ...EMPTY,
+            phase: "idle",
+            error: "That uploaded project expired or couldn't be restored. Upload the zip again.",
+          });
+          return;
+        }
         setAnalysis((current) => ({
           ...current,
           phase: "error",
@@ -193,6 +202,21 @@ export function useAnalysis() {
     setAnalysis(EMPTY);
   }, [close]);
 
+  // Restores a previously uploaded project after login (never auto-deploys).
+  const resume = useCallback(
+    (projectId: string) => {
+      projectRef.current = projectId;
+      setAnalysis({ ...EMPTY, phase: "streaming", fileName: "your project", startedAt: Date.now() });
+      listen(projectId, true);
+    },
+    [listen],
+  );
+
+  // Shows a friendly error on the upload screen without clearing other flows.
+  const setError = useCallback((message: string) => {
+    setAnalysis({ ...EMPTY, phase: "idle", error: message });
+  }, []);
+
   // The deploy screen needs the id to start a deployment for this upload.
-  return { analysis, run, retry, reset, projectId: projectRef.current };
+  return { analysis, run, resume, retry, reset, setError, projectId: projectRef.current };
 }
