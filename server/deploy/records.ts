@@ -17,7 +17,7 @@ import {
 // stream reads it, and the cleanup command uses it to delete what we created.
 
 export type DeploymentStore = {
-  create(projectId: string, projectName: string, ownerKey?: string): Deployment;
+  create(projectId: string, projectName: string, userId?: string): Deployment;
   get(id: string): Deployment | null;
   addEvent(id: string, event: DeployEvent): void;
   addLogs(id: string, lines: LogLine[]): void;
@@ -57,12 +57,12 @@ export function createDeploymentStore(dataDir: string): DeploymentStore {
   };
 
   return {
-    create(projectId, projectName, ownerKey) {
+    create(projectId, projectName, userId) {
       const record: Deployment = {
         id: crypto.randomUUID(),
         projectId,
         projectName: projectName.slice(0, 100),
-        ...(ownerKey ? { ownerKey } : {}),
+        ...(userId ? { userId } : {}),
         status: "running",
         events: [],
         services: [],

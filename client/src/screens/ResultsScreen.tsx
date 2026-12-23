@@ -48,6 +48,7 @@ type Props = {
   connection: VercelConnection;
   onDisconnect?: () => void;
   onSaveToken?: (token: string) => Promise<string | null>;
+  resumedAfterLogin?: boolean;
   onDeploy: (env: Record<string, string>) => void;
   onReset: () => void;
 };
@@ -58,7 +59,16 @@ const MOCK_UI = import.meta.env.VITE_MOCK_UI === "true";
 
 // One screen, two looks: the same plan picks the "ready" or "needs fixes"
 // layout from readiness.verdict.
-export function ResultsScreen({ plan, analysis, connection, onDisconnect = () => {}, onSaveToken, onDeploy, onReset }: Props) {
+export function ResultsScreen({
+  plan,
+  analysis,
+  connection,
+  onDisconnect = () => {},
+  onSaveToken,
+  resumedAfterLogin = false,
+  onDeploy,
+  onReset,
+}: Props) {
   const [values, setValues] = useState<Record<string, string>>({});
   const findings = plan.readiness?.findings ?? [];
   const notReady = plan.readiness?.verdict === "not_ready";
@@ -98,6 +108,16 @@ export function ResultsScreen({ plan, analysis, connection, onDisconnect = () =>
       />
 
       <main className="mx-auto flex w-full max-w-[1320px] min-h-0 flex-1 flex-col gap-4 px-8 pb-8">
+        {resumedAfterLogin && (
+          <p
+            role="status"
+            className="rounded-row border border-line-strong bg-surface-2 px-4 py-2.5 text-sm text-text"
+          >
+            {asked.length > 0
+              ? "You're signed in. Please re-enter any environment variable values in the Env variables tab before clicking Deploy — we don't store them across login."
+              : "You're signed in. Review your project details and click Deploy when you're ready."}
+          </p>
+        )}
         {!notReady && needsVercelSignIn && (
           <div
             role="note"

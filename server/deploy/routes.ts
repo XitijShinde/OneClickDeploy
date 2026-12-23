@@ -1,8 +1,8 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import express, { Router, type Request } from "express";
 import type { DeployEvent, Deployment, Plan } from "../../shared/plan.js";
+import { createRequireAuth, type AuthMiddlewareOptions } from "../auth/middleware.js";
 import { analyzeProject } from "../analyzer/analyze.js";
 import { backendsOf, deployAll, frontendsOf, type DeployAllOptions, type Reporter } from "./deployAll.js";
 import { readIntegrationConfigFromEnv, type IntegrationConfig } from "./integration.js";
@@ -18,12 +18,19 @@ import { resolveVercelAuth, type VercelAuth } from "./vercelAuth.js";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const FOLLOW_MS = 1_000;
 
-type ProjectMeta = { hash: string; name: string; withheldSecretFiles: string[]; fileCount?: number };
+type ProjectMeta = {
+  hash: string;
+  name: string;
+  withheldSecretFiles: string[];
+  fileCount?: number;
+  ownerUserId?: string;
+};
 
 export type DeployRouterOptions = {
   tokenStore?: TokenStore;
   getIntegrationConfig?: () => IntegrationConfig;
   rateLimit?: RateLimitOptions;
+  auth?: AuthMiddlewareOptions;
 };
 
 // Only the settings the plan asked for are accepted, so a request can't set
@@ -45,31 +52,6 @@ export function missingRequiredEnv(plan: Plan, env: Record<string, string>): str
   return (plan.mustSetEnvVars ?? []).filter((name) => !env[name]?.trim());
 }
 
-function ownerKeysOf(req: Request): string[] | null {
-  if (!req.session) return null;
-  const keys: string[] = [];
-  if (req.session.vercel?.sessionKey) keys.push(req.session.vercel.sessionKey);
-  if (req.session.deployOwnerId) keys.push(req.session.deployOwnerId);
-  return keys;
-}
-
-async function ensureOwnerKey(req: Request): Promise<string | undefined> {
-  if (!req.session) return undefined;
-  if (req.session.vercel?.sessionKey) return req.session.vercel.sessionKey;
-  if (!req.session.deployOwnerId) {
-    req.session.deployOwnerId = crypto.randomUUID();
-    await new Promise<void>((resolve) => req.session.save(() => resolve()));
-  }
-  return req.session.deployOwnerId;
-}
-
-function canAccessDeployment(record: Deployment, req: Request): boolean {
-  const keys = ownerKeysOf(req);
-  if (keys === null) return !record.ownerKey;
-  if (!record.ownerKey) return false;
-  return keys.includes(record.ownerKey);
-}
-
 export function createDeployRouter(
   dataDir: string,
   store: DeploymentStore = createDeploymentStore(dataDir),
@@ -78,9 +60,10 @@ export function createDeployRouter(
   const projectsDir = path.join(dataDir, "projects");
   const router = Router();
 
+  const requireAuth = createRequireAuth(options.auth);
   const limiter = createDeployRateLimiter(options.rateLimit);
 
-  router.post("/projects/:id/deploy", express.json({ limit: "64kb" }), limiter, async (req, res) => {
+  router.post("/projects/:id/deploy", requireAuth, express.json({ limit: "64kb" }), limiter, async (req, res) => {
     const id = String(req.params.id);
     const metaPath = path.join(projectsDir, id, "meta.json");
     if (!UUID.test(id) || !fs.existsSync(metaPath)) {
@@ -88,7 +71,17 @@ export function createDeployRouter(
       return;
     }
 
+    const userId = req.authUser!.id;
     const meta: ProjectMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    if (meta.ownerUserId && meta.ownerUserId !== userId) {
+      res.status(403).json({ error: "You do not have permission to deploy this project." });
+      return;
+    }
+    if (!meta.ownerUserId && req.session && !req.session.uploadedProjectIds?.includes(id)) {
+      res.status(403).json({ error: "We couldn't verify that you uploaded this project. Please upload the zip again." });
+      return;
+    }
+
     const projectDir = path.join(projectsDir, id, "src");
 
     // The plan is worked out here, never taken from the request, because it
@@ -121,6 +114,13 @@ export function createDeployRouter(
 
     let vercel: VercelAuth | null = null;
     if (frontendsOf(plan).length > 0) {
+      if (req.session?.vercel && req.session.vercelOwnerUserId && req.session.vercelOwnerUserId !== userId) {
+        res.status(403).json({
+          error: "The connected Vercel account belongs to another signed-in user. Disconnect and reconnect your own Vercel account.",
+        });
+        return;
+      }
+
       const config = (options.getIntegrationConfig ?? readIntegrationConfigFromEnv)();
       const found = await resolveVercelAuth(req, options.tokenStore, config);
       vercel = found.auth;
@@ -129,10 +129,19 @@ export function createDeployRouter(
         res.status(401).json({ error: found.error ?? "Connect your Vercel account before deploying." });
         return;
       }
+
+      if (req.session?.vercel && !req.session.vercelOwnerUserId) {
+        req.session.vercelOwnerUserId = userId;
+        await new Promise<void>((resolve) => req.session.save(() => resolve()));
+      }
     }
 
-    const ownerKey = await ensureOwnerKey(req);
-    const record = store.create(id, meta.name, ownerKey);
+    if (!meta.ownerUserId) {
+      meta.ownerUserId = userId;
+      fs.writeFileSync(metaPath, JSON.stringify(meta));
+    }
+
+    const record = store.create(id, meta.name, userId);
     res.status(202).json({ deploymentId: record.id });
 
     // Deliberately not awaited: the reply has already been sent.
@@ -140,10 +149,11 @@ export function createDeployRouter(
     void runDeployment(record.id, { projectDir, projectName: meta.name, plan, cacheDir, envVars, vercel }, store);
   });
 
-  router.get("/deployments", (req, res) => {
+  // The signed-in user's own deployments, newest first, without the logs.
+  router.get("/deployments", requireAuth, (req, res) => {
     const deployments = store
       .all()
-      .filter((record) => canAccessDeployment(record, req))
+      .filter((record) => record.userId === req.authUser!.id)
       .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
       .slice(0, 20)
       .map((record) => ({
@@ -163,13 +173,13 @@ export function createDeployRouter(
     res.json({ deployments });
   });
 
-  router.get("/deployments/:id", async (req, res) => {
+  router.get("/deployments/:id", requireAuth, async (req, res) => {
     const record = store.get(String(req.params.id));
     if (!record) {
       res.status(404).json({ error: "Deployment not found." });
       return;
     }
-    if (!canAccessDeployment(record, req)) {
+    if (!record.userId || record.userId !== req.authUser!.id) {
       res.status(403).json({ error: "You do not have access to this deployment." });
       return;
     }
@@ -191,14 +201,14 @@ export function createDeployRouter(
   });
 
   // The same record, followed live. Same event style as the analyzer's stream.
-  router.get("/deployments/:id/stream", (req, res) => {
+  router.get("/deployments/:id/stream", requireAuth, (req, res) => {
     const id = String(req.params.id);
     const initial = store.get(id);
     if (!initial) {
       res.status(404).json({ error: "Deployment not found." });
       return;
     }
-    if (!canAccessDeployment(initial, req)) {
+    if (!initial.userId || initial.userId !== req.authUser!.id) {
       res.status(403).json({ error: "You do not have access to this deployment." });
       return;
     }

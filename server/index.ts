@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import session from "express-session";
 import { analyzerErrorHandler, createAnalyzerRouter } from "./analyzer/routes.js";
+import { createCorsMiddleware } from "./auth/middleware.js";
+import { createAuthRouter } from "./auth/routes.js";
 import { startProjectCleanup } from "./deploy/cleanup.js";
 import { createIntegrationRouter, readIntegrationConfigFromEnv } from "./deploy/integration.js";
 import { createDeploymentStore } from "./deploy/records.js";
@@ -32,9 +34,11 @@ app.use(
 // Vercel tokens are encrypted on disk with TOKEN_ENCRYPTION_KEY.
 const tokenStore = new FileEncryptedTokenStore(path.join(dataDir, "vercel-tokens.json"));
 
+app.use("/api", createCorsMiddleware());
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true });
 });
+app.use("/api", createAuthRouter(dataDir));
 app.use("/api", createAnalyzerRouter(dataDir));
 app.use(
   "/api",

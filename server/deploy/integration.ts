@@ -25,7 +25,6 @@ export type VercelSession = {
 declare module "express-session" {
   interface SessionData {
     vercel?: VercelSession;
-    deployOwnerId?: string;
   }
 }
 
