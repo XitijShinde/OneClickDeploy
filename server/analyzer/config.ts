@@ -3,7 +3,8 @@ export const LIMITS = {
   zipEntries: 200_000,
   extractedFiles: 20_000,
   extractedBytes: 300 * 1024 * 1024,
-  fileBytes: 50 * 1024 * 1024,
+  // Matches pushFileBytes, so a model file the push step accepts isn't refused here.
+  fileBytes: 95 * 1024 * 1024,
 
   // AI limits: these keep cost predictable on any project size.
   aiRounds: 2,
@@ -66,6 +67,15 @@ export const BINARY_EXTENSIONS = new Set([
 ]);
 
 const SAFE_ENV_TEMPLATE = /^\.env\.(example|sample|template|dist)$/i;
+
+// Database files and dumps hold the project's data: users, emails, password
+// hashes. They may be deployed (an app can need its starting data), but their
+// contents are never read into an AI request, however small they are.
+const DATA_FILE = /\.(db|db3|sqlite|sqlite3|s3db|sl3|db-journal|db-wal|db-shm|sqlite-journal|sqlite-wal|sqlite3-journal|sql|dump|bak|mdb|accdb|rdb|bson|ibd|frm|myd)$/i;
+
+export function isDataFile(filePath: string): boolean {
+  return DATA_FILE.test(filePath);
+}
 
 export function isSecretFile(filePath: string): boolean {
   const name = filePath.split("/").pop()!.toLowerCase();

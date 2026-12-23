@@ -1,4 +1,4 @@
-import { LIMITS, isSecretFile } from "../config.js";
+import { LIMITS, isSecretFile, isDataFile } from "../config.js";
 import { isSafeRelativePath } from "../commands.js";
 import { redactSecrets } from "../redact.js";
 import { isBinary, readCapped, type ScanResult } from "../scan.js";
@@ -39,7 +39,11 @@ export class CodeBudget {
 
 export function isReadable(filePath: string, scan: ScanResult): boolean {
   return (
-    isSafeRelativePath(filePath) && scan.byPath.has(filePath) && !isSecretFile(filePath) && !isBinary(filePath)
+    isSafeRelativePath(filePath) &&
+    scan.byPath.has(filePath) &&
+    !isSecretFile(filePath) &&
+    !isDataFile(filePath) &&
+    !isBinary(filePath)
   );
 }
 

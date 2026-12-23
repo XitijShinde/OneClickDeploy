@@ -25,10 +25,16 @@ import {
   blockersOf,
   countLine,
   deployPlanOf,
+  downloadRenderYaml,
   estimateMinutes,
   firstSentence,
+  fixedSettings,
   folderOf,
   inDeployOrder,
+  databaseHint,
+  isDatabaseSetting,
+  isPublicSetting,
+  missingRequired,
   settingsToAsk,
   warningsOf,
 } from "../lib/plan";
@@ -53,7 +59,7 @@ export function ResultsScreen({ plan, analysis, connection, onDeploy, onReset }:
   const [values, setValues] = useState<Record<string, string>>({});
   const findings = plan.readiness?.findings ?? [];
   const notReady = plan.readiness?.verdict === "not_ready";
-  const deploy = deployPlanOf(plan, connection.connected);
+  const deploy = deployPlanOf(plan, connection.connected, missingRequired(plan, values));
   const asked = settingsToAsk(plan);
 
   const startDeploy = () => {
@@ -121,6 +127,7 @@ function VerdictCard({ plan, summary }: { plan: Plan; summary: string }) {
         <div>
           <Chip tone="ink">{warnings > 0 ? "Ready, with warnings" : "Ready to deploy"}</Chip>
           <p className="mt-2 text-sm text-ink-muted">{readiness ? countLine(readiness.findings) : "No checks ran"}</p>
+          {plan.aiProfile && <p className="mt-1 text-sm font-medium text-accent">{plan.aiProfile.label}</p>}
         </div>
       </div>
       <p className="mt-5 line-clamp-4 text-[21px] leading-snug font-medium tracking-tight">
@@ -240,6 +247,12 @@ function DetailTabs({
   aside: string;
 }) {
   const auto = automaticSettings(plan);
+  const required = plan.mustSetEnvVars ?? [];
+  const dbHint = databaseHint(plan);
+  const generated = plan.generatedEnvVars ?? [];
+  const fixed = fixedSettings(plan);
+  const hasWebsite = plan.services.some((service) => service.role === "frontend");
+  const hasBackend = plan.services.some((service) => service.role === "backend");
   const explanation = plan.explanation;
   const deployable = inDeployOrder(plan.services.filter((service) => service.role !== "database"));
 
@@ -263,6 +276,12 @@ function DetailTabs({
               />
             </div>
           ))}
+          {plan.renderYaml && (
+            <div className="flex flex-wrap items-center gap-3 md:col-span-2">
+              <Button onClick={() => downloadRenderYaml(plan)}>Download render.yaml</Button>
+              <span className="text-sm text-muted">A Render Blueprint for your backend, so you can deploy it again yourself. Secrets are left out.</span>
+            </div>
+          )}
         </div>
       ),
     },
@@ -323,12 +342,12 @@ function DetailTabs({
       id: "env",
       label: (
         <>
-          Env variables{auto.length > 0 && <> · {auto.length} <span className="text-accent">auto</span></>}
+          Env variables{auto.length + generated.length + fixed.length > 0 && <> · {auto.length + generated.length + fixed.length} <span className="text-accent">auto</span></>}
         </>
       ),
       content: (
         <div className="max-w-3xl space-y-4">
-          {asked.length === 0 && auto.length === 0 && <p className="text-muted">This project doesn't need any settings.</p>}
+          {asked.length === 0 && auto.length === 0 && generated.length === 0 && fixed.length === 0 && <p className="text-muted">This project doesn't need any settings.</p>}
           {asked.length > 0 && (
             <fieldset className="space-y-3">
               <legend className="mb-1 text-sm text-muted">
@@ -336,7 +355,20 @@ function DetailTabs({
               </legend>
               {asked.map((name) => (
                 <label key={name} className="grid items-center gap-2 sm:grid-cols-[14rem_1fr]">
-                  <span className="font-mono text-sm">{name}</span>
+                  <span className="flex flex-col gap-1">
+                    <span className="font-mono text-sm">{name}</span>
+                    <span className="flex flex-wrap gap-1.5">
+                      {required.includes(name) && <Chip tone="warn">required</Chip>}
+                      {hasWebsite && isPublicSetting(name) ? (
+                        <Chip tone="warn">public · built into the website</Chip>
+                      ) : hasBackend && !isPublicSetting(name) ? (
+                        <Chip>kept on the server</Chip>
+                      ) : null}
+                    </span>
+                    {required.includes(name) && isDatabaseSetting(name) && dbHint && (
+                      <span className="text-xs text-muted">{dbHint}</span>
+                    )}
+                  </span>
                   <input
                     type="password"
                     autoComplete="off"
@@ -347,6 +379,26 @@ function DetailTabs({
                 </label>
               ))}
             </fieldset>
+          )}
+          {(generated.length > 0 || fixed.length > 0) && (
+            <ul className="space-y-2">
+              {generated.map((name) => (
+                <li key={name} className="flex items-center gap-3 text-sm">
+                  <span className="font-mono">{name}</span>
+                  <Chip tone="ok">auto</Chip>
+                  <span className="text-muted">A random secret, made fresh for this deploy.</span>
+                </li>
+              ))}
+              {fixed.map(({ key, value }) => (
+                <li key={key} className="flex items-center gap-3 text-sm">
+                  <span className="font-mono">{key}</span>
+                  <Chip tone="ok">auto</Chip>
+                  <span className="text-muted">
+                    Set to <span className="font-mono">{value}</span>, from render.yaml.
+                  </span>
+                </li>
+              ))}
+            </ul>
           )}
           {auto.length > 0 && (
             <ul className="space-y-2">

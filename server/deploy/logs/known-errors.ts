@@ -50,6 +50,96 @@ const PIP_NAMES: Record<string, string> = {
 };
 
 const RULES: Rule[] = [
+  // AI and machine learning failures. They come first because their logs
+  // also contain the generic lines later rules look for, such as "no open ports".
+  {
+    id: "chroma-sqlite",
+    pattern: /unsupported version of sqlite3|Chroma requires sqlite3 >= ?3\.35/i,
+    explain: () => ({
+      title: "Chroma needs a newer SQLite than the server has",
+      simpleExplanation: "Chroma stores its data with SQLite, and the server's built-in SQLite is older than Chroma accepts.",
+      fixSteps: [
+        "Add pysqlite3-binary to requirements.txt.",
+        "At the very top of your main file, before importing chromadb, add: __import__(\"pysqlite3\"); import sys; sys.modules[\"sqlite3\"] = sys.modules.pop(\"pysqlite3\")",
+        "Or use a hosted vector database such as Pinecone or Chroma Cloud, which also keeps your data after a restart.",
+      ],
+    }),
+  },
+  {
+    id: "libgl-missing",
+    pattern: /libGL\.so\.1|libgthread-2\.0\.so\.0/,
+    explain: (_m, log) => ({
+      title: "OpenCV needs screen libraries the server doesn't have",
+      simpleExplanation: "The normal opencv-python package expects a desktop with a screen. A server has none, so it can't load.",
+      fixSteps: ["In requirements.txt, replace opencv-python with opencv-python-headless.", "Upload the project again."],
+      ...pythonLocation(log),
+    }),
+  },
+  {
+    id: "disk-full",
+    pattern: /No space left on device/i,
+    explain: () => ({
+      title: "The packages are too big for the server's disk",
+      simpleExplanation: "Installing your packages filled the disk. Machine learning libraries such as PyTorch, TensorFlow and CUDA builds are several gigabytes.",
+      fixSteps: [
+        "Remove packages you don't use from requirements.txt.",
+        "For PyTorch, add \"--extra-index-url https://download.pytorch.org/whl/cpu\" as the first line of requirements.txt to get the much smaller CPU build.",
+        "Or call a hosted model API instead of installing the model.",
+      ],
+    }),
+  },
+  {
+    id: "gradio-local",
+    pattern: /Running on local URL:\s*http:\/\/(127\.0\.0\.1|localhost)/,
+    explain: (_m, log) => ({
+      title: "Gradio is only listening on its own computer",
+      simpleExplanation: "Gradio started on 127.0.0.1:7860, which can't be reached from outside, so the host never found your app.",
+      fixSteps: ['Launch with demo.launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", 7860))).', 'Add "import os" at the top of the file, then upload the project again.'],
+      ...pythonLocation(log),
+    }),
+  },
+  {
+    id: "model-file-missing",
+    pattern: /(?:No such file or directory: ['"]([^'"]+\.(?:pkl|pickle|joblib|h5|keras|pt|pth|onnx|safetensors|tflite|bin|faiss|index))['"])|could not open (\S+\.(?:faiss|index|bin)) for reading/i,
+    explain: (m, log) => ({
+      title: `The app can't find ${projectPath(m[1] ?? m[2] ?? "its model file")}`,
+      simpleExplanation: "The app loads a saved model or index from a file that isn't in the upload, or it uses a path that only exists on your computer.",
+      fixSteps: [
+        "Make sure the file is inside the project folder you zipped, and that it isn't listed in .gitignore.",
+        "Load it with a path relative to the code, for example os.path.join(os.path.dirname(__file__), \"model.pkl\").",
+        "Files over 95 MB can't be uploaded: put them on Hugging Face Hub and download them when the app starts.",
+      ],
+      ...pythonLocation(log),
+    }),
+  },
+  {
+    id: "llm-auth",
+    pattern: /AuthenticationError|invalid_api_key|Incorrect API key|API key not valid|API_KEY_INVALID|invalid x-api-key|Invalid API Key|PermissionDenied[^\n]*API key/i,
+    explain: (_m, log) => ({
+      title: "The AI provider rejected your API key",
+      simpleExplanation: "The key the app sent to the AI service is wrong, expired or for a different service, so every AI request is refused.",
+      fixSteps: [
+        "Create a new key on the provider's website and copy it with no spaces before or after it.",
+        "Check you typed it under the right name, such as OPENAI_API_KEY or GROQ_API_KEY.",
+        "Deploy again with the new key.",
+      ],
+      ...pythonLocation(log),
+    }),
+  },
+  {
+    id: "llm-quota",
+    pattern: /insufficient_quota|You exceeded your current quota|RESOURCE_EXHAUSTED|RateLimitError|rate_limit_exceeded/i,
+    explain: (_m, log) => ({
+      title: "The AI provider's limit has been reached",
+      simpleExplanation: "The key works, but its free requests or credit are used up for now, so the AI service is refusing more.",
+      fixSteps: [
+        "Wait a minute and try again: free tiers often allow only a few requests per minute.",
+        "Check the usage page on the provider's website, and add credit if it says the quota is used up.",
+        "Or switch to a provider with a free tier, such as Groq or Gemini.",
+      ],
+      ...pythonLocation(log),
+    }),
+  },
   {
     id: "python-module-missing",
     pattern: /ModuleNotFoundError: No module named ['"]([\w.]+)['"]/,

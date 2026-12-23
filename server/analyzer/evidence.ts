@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { ProjectType } from "../../shared/plan.js";
 import { isBinary, readCapped, type ScanResult } from "./scan.js";
-import { isPlatformEnvVar } from "./config.js";
+import { isPlatformEnvVar, isDataFile } from "./config.js";
 
 export type AppCandidate = {
   dir: string;
@@ -164,6 +164,11 @@ function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packa
 
   const framework = ["django", "fastapi", "flask"].find(has);
   if (!framework) {
+    const ui = ["streamlit", "gradio"].find((name) => has(name) || importsIn(scan, dir, name) !== null);
+    if (ui) {
+      inspectPythonUi(ui as "streamlit" | "gradio", file, scan, evidence, has);
+      return;
+    }
     if (depth(file) === 0) evidence.unclearReasons.push(`${file} doesn't use a web framework we recognize.`);
     return;
   }
@@ -178,7 +183,9 @@ function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packa
     startCommand = `uvicorn ${module}:${variable} --host 0.0.0.0 --port $PORT`;
   }
   if (framework === "flask" && module && variable) {
-    startCommand = `gunicorn ${module}:${variable} --bind 0.0.0.0:$PORT`;
+    // An app factory is called by gunicorn, and the shell needs the brackets quoted.
+    const target = variable.endsWith("()") ? `'${module}:${variable}'` : `${module}:${variable}`;
+    startCommand = `gunicorn ${target} --bind 0.0.0.0:$PORT`;
   }
   if (framework === "django") {
     const wsgi = scan.files.find((f) => f.path.startsWith(dir === "." ? "" : `${dir}/`) && f.path.endsWith("/wsgi.py"));
@@ -214,6 +221,54 @@ function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packa
     runtime: heavyPackages.length > 0 ? "docker" : "python",
     heavyPackages: heavyPackages.length > 0 ? heavyPackages : undefined,
     evidence: [`Found "${framework}" in ${file}.`, ...extra],
+  });
+}
+
+// The .py file in this folder that imports the library, preferring the usual names.
+function importsIn(scan: ScanResult, dir: string, library: string): string | null {
+  const inFolder = scan.files
+    .map((f) => f.path)
+    .filter((f) => f.endsWith(".py") && dirOf(f) === dir);
+  const preferred = ["streamlit_app.py", "app.py", "main.py", "Home.py", "home.py"].map((name) => inDir(dir, name));
+  const ordered = [...preferred.filter((f) => inFolder.includes(f)), ...inFolder.filter((f) => !preferred.includes(f))];
+  const pattern = new RegExp(`^\\s*(import\\s+${library}\\b|from\\s+${library}\\b)`, "m");
+  return ordered.find((f) => pattern.test(readCapped(scan.root, f, SOURCE_BYTES))) ?? null;
+}
+
+// Streamlit and Gradio apps are Python web apps too: one process serving a page.
+// Streamlit is told the host's port on the command line; Gradio reads it in
+// code, which the gradio-port check looks at.
+function inspectPythonUi(
+  ui: "streamlit" | "gradio",
+  file: string,
+  scan: ScanResult,
+  evidence: Evidence,
+  has: (name: string) => boolean,
+) {
+  const dir = dirOf(file);
+  const entryPath = importsIn(scan, dir, ui);
+  const entry = entryPath ? path.posix.basename(entryPath) : null;
+  const label = ui === "streamlit" ? "Streamlit" : "Gradio";
+  const startCommand = !entry
+    ? null
+    : ui === "streamlit"
+      ? `streamlit run ${entry} --server.port $PORT --server.address 0.0.0.0`
+      : `python ${entry}`;
+  if (!startCommand) evidence.unclearReasons.push(`The ${label} app in ${dir} has no file that imports ${ui}.`);
+
+  const heavyPackages = Object.keys(HEAVY_PYTHON_PACKAGES).filter(has);
+  evidence.apps.push({
+    dir,
+    role: "backend",
+    type: "python-backend",
+    framework: label,
+    installCommand: file.endsWith("requirements.txt") ? `pip install -r ${path.posix.basename(file)}` : null,
+    buildCommand: null,
+    outputDirectory: null,
+    startCommand,
+    runtime: heavyPackages.length > 0 ? "docker" : "python",
+    heavyPackages: heavyPackages.length > 0 ? heavyPackages : undefined,
+    evidence: [`Found "${ui}" in ${file}.`, ...(entry ? [`The ${label} app starts from ${entryPath}.`] : [])],
   });
 }
 
@@ -278,6 +333,10 @@ function scanSource(scan: ScanResult, evidence: Evidence) {
   const varsByApp = new Map<string, Set<string>>(frontends.map((app) => [app.dir, new Set<string>()]));
 
   for (const name of envTemplateNames(scan) ?? []) envVars.add(name);
+  // Prisma names its connection setting in the schema, not in the code.
+  for (const prisma of scan.files.filter((f) => f.path.endsWith("schema.prisma")).slice(0, 3)) {
+    for (const match of readCapped(scan.root, prisma.path, 64 * 1024).matchAll(/env\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)/g)) envVars.add(match[1]);
+  }
 
   const sources = scan.files.filter((f) => SOURCE_FILE.test(f.path) && !/(^|\/)(tests?|__tests__)\//.test(f.path) && !/\.(test|spec)\./.test(f.path));
   for (const file of sources.slice(0, MAX_SOURCE_FILES)) {
@@ -387,7 +446,7 @@ export function selectKeyFiles(scan: ScanResult): string[] {
     return 99;
   };
   return scan.files
-    .filter((f) => !isBinary(f.path) && depth(f.path) <= 3 && rank(f.path) < 99)
+    .filter((f) => !isBinary(f.path) && !isDataFile(f.path) && depth(f.path) <= 3 && rank(f.path) < 99)
     .sort((a, b) => rank(a.path) - rank(b.path) || depth(a.path) - depth(b.path) || a.path.localeCompare(b.path))
     .map((f) => f.path);
 }

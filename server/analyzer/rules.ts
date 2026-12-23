@@ -1,4 +1,6 @@
 import { PLATFORMS, type Explanation, type Plan, type ProjectType, type Readiness, type Service } from "../../shared/plan.js";
+import { detectAiStack, implicitAiKeys, isAiKeyName } from "./aiStack.js";
+import { blueprintFor, readBlueprint, type Blueprint } from "./blueprint.js";
 import { enabledPlatforms } from "./config.js";
 import { DOCKERFILE_PATH, generateDockerfile } from "./dockerfile.js";
 import type { AppCandidate, Evidence } from "./evidence.js";
@@ -112,9 +114,71 @@ export function decideWithRules(evidence: Evidence, fileCount: number) {
   };
 }
 
+// render.yaml settings for a Render backend, matched by folder. Its commands
+// already passed the allowlist when the file was read. A backend built from
+// our generated Dockerfile keeps its Docker build and takes only the extras.
+export function applyBlueprint(services: Service[], blueprint: Blueprint | null): Service[] {
+  if (!blueprint || blueprint.web.length === 0) return services;
+  const backends = services.filter((service) => service.role === "backend" && service.platform === "render");
+
+  return services.map((service) => {
+    if (!backends.includes(service)) return service;
+    const web =
+      blueprint.web.find((item) => item.rootDir === service.rootDirectory) ??
+      (backends.length === 1 && blueprint.web.length === 1 ? blueprint.web[0] : undefined);
+    if (!web) return service;
+
+    const extras = {
+      ...(web.healthCheckPath ? { healthCheckPath: web.healthCheckPath } : {}),
+      ...(web.fixedEnv.length > 0 ? { fixedEnv: web.fixedEnv } : {}),
+    };
+    if (service.runtime === "docker") return { ...service, ...extras };
+    return {
+      ...service,
+      ...(web.installCommand ? { installCommand: web.installCommand, buildCommand: web.buildCommand } : {}),
+      ...(web.startCommand ? { startCommand: web.startCommand } : {}),
+      ...extras,
+    };
+  });
+}
+
+// The settings a backend reads to reach its database, such as DATABASE_URL,
+// MONGO_URI or DB_PASSWORD. Public names never count: a website can't hold one.
+const DATABASE_SETTING =
+  /^(?!VITE_|NEXT_PUBLIC_|REACT_APP_|PUBLIC_)(?:[A-Z0-9]+_)*(DATABASE|DB|MONGO|MONGODB|POSTGRES|POSTGRESQL|PG|MYSQL|SQLALCHEMY_DATABASE)_(URL|URI|CONNECTION_STRING|CONN_STRING|DSN|HOST|USER|USERNAME|PASSWORD|PASS|NAME)$/;
+
+/**
+ * Database settings that must be typed before Deploy. Only for a database
+ * someone else hosts (Postgres, MongoDB, MySQL): SQLite lives in a file.
+ */
+export function databaseSettings(database: Evidence["database"], envVars: string[]): string[] {
+  if (database !== "postgres" && database !== "mongodb" && database !== "mysql") return [];
+  return envVars.filter((name) => DATABASE_SETTING.test(name));
+}
+
 // The single place where a final plan is built, for both rules and Claude.
 export function buildPlan(input: PlanInput, evidence: Evidence, withheldSecretFiles: string[], scan: ScanResult): Plan {
   const warnings = [...input.warnings];
+  const blueprint = readBlueprint(scan);
+  const aiProfile = detectAiStack(scan);
+  if (blueprint) warnings.push(...blueprint.notes);
+
+  const services = applyBlueprint(input.services, blueprint).slice(0, 5);
+  const fixed = new Set(services.flatMap((service) => service.fixedEnv ?? []).map((item) => item.key));
+  const generated = blueprint?.generated ?? [];
+  // Only a backend can keep a provider key private, so only a backend gets one added.
+  const hasBackend = services.some((service) => service.role === "backend");
+  const implicit = hasBackend ? implicitAiKeys(aiProfile, evidence.envVars) : [];
+  const requiredEnvVars = [...new Set([...evidence.envVars, ...implicit, ...(blueprint?.secrets ?? []), ...generated])]
+    .filter((name) => !fixed.has(name))
+    .slice(0, 100);
+  // AI provider keys, database settings and render.yaml secrets must be typed before Deploy.
+  // A public name (VITE_ and the like) is never required: it would put the key on the website.
+  const databaseKeys = databaseSettings(evidence.database, requiredEnvVars);
+  const mustSetEnvVars = requiredEnvVars
+    .filter((name) => !/^(VITE_|NEXT_PUBLIC_|REACT_APP_|PUBLIC_)/.test(name))
+    .filter((name) => isAiKeyName(name) || databaseKeys.includes(name) || (blueprint?.secrets ?? []).includes(name))
+    .slice(0, 30);
   if (withheldSecretFiles.length > 0) {
     warnings.push(`Secret files were found and not used: ${withheldSecretFiles.slice(0, 5).join(", ")}. Add those values as environment variables when deploying.`);
   }
@@ -137,14 +201,16 @@ export function buildPlan(input: PlanInput, evidence: Evidence, withheldSecretFi
     buildCommand: primary?.buildCommand ?? null,
     outputDirectory: primary?.outputDirectory ?? null,
     startCommand: primary?.startCommand ?? null,
-    services: input.services.slice(0, 5),
+    services,
     databaseType: evidence.database,
-    requiredEnvVars: evidence.envVars,
+    requiredEnvVars,
     recommendation: { reasons: input.reasons.slice(0, 8), alternatives: input.alternatives.slice(0, 4) },
     confidence: input.confidence,
     evidence: [
       ...evidence.apps.flatMap((app) => app.evidence),
       ...(evidence.databaseEvidence ? [evidence.databaseEvidence] : []),
+      ...(aiProfile ? [`AI project: ${aiProfile.label}.`] : []),
+      ...(blueprint ? [`Read ${blueprint.file} for the Render settings.`] : []),
       ...evidence.unclearReasons,
       `Scanned ${scan.files.length} files.`,
     ].map((line) => line.slice(0, 300)).slice(0, 20),
@@ -152,8 +218,17 @@ export function buildPlan(input: PlanInput, evidence: Evidence, withheldSecretFi
     supported: !needsReview && unavailable.length === 0,
     needsReview,
     enabledPlatforms: PLATFORMS.filter((name) => enabled.includes(name)),
+    ...(aiProfile ? { aiProfile } : {}),
+    ...(mustSetEnvVars.length > 0 ? { mustSetEnvVars } : {}),
+    ...(generated.length > 0 ? { generatedEnvVars: generated.slice(0, 30) } : {}),
+    ...renderYamlFor(evidence.projectName, services, requiredEnvVars, generated),
     ...(input.explanation ? { explanation: input.explanation } : {}),
     ...(input.readiness ? { readiness: input.readiness } : {}),
     analysis: input.analysis,
   };
+}
+
+function renderYamlFor(projectName: string, services: Service[], requiredEnvVars: string[], generated: string[]) {
+  const text = blueprintFor({ projectName, services, requiredEnvVars, generatedEnvVars: generated });
+  return text ? { renderYaml: text } : {};
 }

@@ -38,6 +38,11 @@ function readEnvVars(req: Request, allowed: string[]): Record<string, string> | 
   return env;
 }
 
+/** Settings the plan marks as must-set that the user left blank. */
+export function missingRequiredEnv(plan: Plan, env: Record<string, string>): string[] {
+  return (plan.mustSetEnvVars ?? []).filter((name) => !env[name]?.trim());
+}
+
 export function createDeployRouter(
   dataDir: string,
   store: DeploymentStore = createDeploymentStore(dataDir),
@@ -79,6 +84,11 @@ export function createDeployRouter(
     const envVars = readEnvVars(req, plan.requiredEnvVars);
     if (!envVars) {
       res.status(400).json({ error: "Those settings aren't ones this project asked for." });
+      return;
+    }
+    const missing = missingRequiredEnv(plan, envVars);
+    if (missing.length > 0) {
+      res.status(400).json({ error: `Type a value for ${missing.slice(0, 5).join(", ")} first. The app can't start without ${missing.length === 1 ? "it" : "them"}.` });
       return;
     }
 
