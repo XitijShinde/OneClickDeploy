@@ -17,7 +17,7 @@ import {
 // stream reads it, and the cleanup command uses it to delete what we created.
 
 export type DeploymentStore = {
-  create(projectId: string, projectName: string): Deployment;
+  create(projectId: string, projectName: string, ownerKey?: string): Deployment;
   get(id: string): Deployment | null;
   addEvent(id: string, event: DeployEvent): void;
   addLogs(id: string, lines: LogLine[]): void;
@@ -42,7 +42,10 @@ export function createDeploymentStore(dataDir: string): DeploymentStore {
 
   const save = (record: Deployment) => {
     live.set(record.id, record);
-    fs.writeFileSync(fileFor(record.id), JSON.stringify(record, null, 2));
+    const file = fileFor(record.id);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, file);
   };
 
   const load = (id: string): Deployment | null => {
@@ -54,11 +57,12 @@ export function createDeploymentStore(dataDir: string): DeploymentStore {
   };
 
   return {
-    create(projectId, projectName) {
+    create(projectId, projectName, ownerKey) {
       const record: Deployment = {
         id: crypto.randomUUID(),
         projectId,
         projectName: projectName.slice(0, 100),
+        ...(ownerKey ? { ownerKey } : {}),
         status: "running",
         events: [],
         services: [],

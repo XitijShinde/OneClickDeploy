@@ -3,6 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
+import session from "express-session";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DeployEvent, DeploySummary, Diagnosis, FriendlyStage, LogLine, Plan } from "../../shared/plan.js";
 import { analyzeProject } from "../analyzer/analyze.js";
@@ -232,5 +233,147 @@ describe("the deploy route and Vercel", () => {
     const reply = await post("react-basic", { env: { NODE_OPTIONS: "--require ./x.js" } });
 
     expect(reply.status).toBe(400);
+  });
+
+  it("lists saved deployments newest first without log payloads", async () => {
+    const store = createDeploymentStore(dataDir);
+    const older = store.create(projectId, "older-site");
+    store.addLogs(older.id, [{ service: "frontend", platform: "vercel", ts: "2026-01-01T00:00:00Z", text: "secret-log", level: "info" }]);
+    store.finish(older.id, {
+      status: "live",
+      services: [{ role: "frontend", platform: "vercel", url: "https://older-site.vercel.app" }],
+    });
+
+    // Ensure a strictly newer startedAt timestamp on the second record.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const newer = store.create(projectId, "newer-site");
+    store.finish(newer.id, {
+      status: "failed",
+      services: [],
+      error: { message: "Build failed", logs: ["err"] },
+    });
+
+    const app = express();
+    app.use("/api", createDeployRouter(dataDir, store));
+    const server = await new Promise<http.Server>((resolve) => {
+      const started = app.listen(0, () => resolve(started));
+    });
+    try {
+      const port = (server.address() as { port: number }).port;
+      const response = await fetch(`http://127.0.0.1:${port}/api/deployments`);
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        deployments: Array<{ id: string; projectName: string; status: string; logs?: unknown; error?: { message: string } }>;
+      };
+      expect(body.deployments.map((d) => d.projectName)).toEqual(["newer-site", "older-site"]);
+      expect(body.deployments[0].error).toEqual({ message: "Build failed" });
+      expect(body.deployments[1].logs).toBeUndefined();
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rate-limits excessive deploy requests with Retry-After", async () => {
+    const dir = path.join(dataDir, "projects", projectId);
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.cpSync(path.join(projects, "react-basic"), path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify({ hash: "h", name: "react-basic", withheldSecretFiles: [] }));
+    vi.stubEnv("ALLOW_DEV_VERCEL_TOKEN", "");
+
+    const app = express();
+    app.use(
+      "/api",
+      createDeployRouter(dataDir, createDeploymentStore(dataDir), {
+        rateLimit: { maxRequests: 2, windowMs: 60_000 },
+      }),
+    );
+    const server = await new Promise<http.Server>((resolve) => {
+      const started = app.listen(0, () => resolve(started));
+    });
+    try {
+      const port = (server.address() as { port: number }).port;
+      const url = `http://127.0.0.1:${port}/api/projects/${projectId}/deploy`;
+      const first = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      const second = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      const third = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+
+      expect(first.status).toBe(401);
+      expect(second.status).toBe(401);
+      expect(third.status).toBe(429);
+      expect(Number(third.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("enforces session ownership and supports checkReachable=true", async () => {
+    const store = createDeploymentStore(dataDir);
+    const ownedByA = store.create(projectId, "site-a", "owner_a");
+    store.finish(ownedByA.id, {
+      status: "live",
+      services: [{ role: "frontend", platform: "vercel", url: "https://site-a.vercel.app" }],
+    });
+    const ownedByB = store.create(projectId, "site-b", "owner_b");
+    store.finish(ownedByB.id, { status: "live", services: [] });
+
+    if (process.platform !== "win32") {
+      expect(fs.statSync(path.join(dataDir, "deployments", `${ownedByA.id}.json`)).mode & 0o777).toBe(0o600);
+    }
+
+    const app = express();
+    app.use(
+      session({
+        secret: "test-secret",
+        resave: false,
+        saveUninitialized: false,
+      }),
+    );
+    app.use((req, _res, next) => {
+      const owner = req.headers["x-test-owner"];
+      if (typeof owner === "string") req.session.deployOwnerId = owner;
+      next();
+    });
+    app.use("/api", createDeployRouter(dataDir, store));
+
+    const server = await new Promise<http.Server>((resolve) => {
+      const started = app.listen(0, () => resolve(started));
+    });
+    const originalFetch = globalThis.fetch;
+    try {
+      const port = (server.address() as { port: number }).port;
+
+      const listA = await originalFetch(`http://127.0.0.1:${port}/api/deployments`, {
+        headers: { "x-test-owner": "owner_a" },
+      });
+      expect(listA.status).toBe(200);
+      expect(((await listA.json()) as { deployments: Array<{ projectName: string }> }).deployments.map((d) => d.projectName)).toEqual([
+        "site-a",
+      ]);
+
+      const forbiddenGet = await originalFetch(`http://127.0.0.1:${port}/api/deployments/${ownedByA.id}`, {
+        headers: { "x-test-owner": "owner_b" },
+      });
+      expect(forbiddenGet.status).toBe(403);
+
+      const forbiddenStream = await originalFetch(`http://127.0.0.1:${port}/api/deployments/${ownedByA.id}/stream`, {
+        headers: { "x-test-owner": "owner_b" },
+      });
+      expect(forbiddenStream.status).toBe(403);
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 200 })) as unknown as typeof fetch;
+      const reachRes = await originalFetch(`http://127.0.0.1:${port}/api/deployments/${ownedByA.id}?checkReachable=true`, {
+        headers: { "x-test-owner": "owner_a" },
+      });
+      expect(reachRes.status).toBe(200);
+      expect(await reachRes.json()).toMatchObject({
+        id: ownedByA.id,
+        reachable: true,
+        protectionDetected: false,
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      vi.restoreAllMocks();
+      server.close();
+    }
   });
 });

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Finding, Plan, Service } from "../../../shared/plan";
 import { TopBar } from "../components/TopBar";
+import { VercelStatus } from "../components/VercelStatus";
 import {
   Button,
   Card,
@@ -32,13 +33,15 @@ import {
   settingsToAsk,
   warningsOf,
 } from "../lib/plan";
-import { canDeployTo } from "../lib/platforms";
+import { canDeployTo, hasDeployableFrontend } from "../lib/platforms";
 import type { VercelConnection } from "../lib/vercel";
 
 type Props = {
   plan: Plan;
   analysis: Analysis;
   connection: VercelConnection;
+  onDisconnect?: () => void;
+  onSaveToken?: (token: string) => Promise<string | null>;
   onDeploy: (env: Record<string, string>) => void;
   onReset: () => void;
 };
@@ -49,7 +52,7 @@ const MOCK_UI = import.meta.env.VITE_MOCK_UI === "true";
 
 // One screen, two looks: the same plan picks the "ready" or "needs fixes"
 // layout from readiness.verdict.
-export function ResultsScreen({ plan, analysis, connection, onDeploy, onReset }: Props) {
+export function ResultsScreen({ plan, analysis, connection, onDisconnect = () => {}, onSaveToken, onDeploy, onReset }: Props) {
   const [values, setValues] = useState<Record<string, string>>({});
   const findings = plan.readiness?.findings ?? [];
   const notReady = plan.readiness?.verdict === "not_ready";
@@ -67,6 +70,8 @@ export function ResultsScreen({ plan, analysis, connection, onDeploy, onReset }:
     .filter(Boolean)
     .join(" · ");
 
+  const needsVercelSignIn = !connection.connected && hasDeployableFrontend(plan);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <TopBar
@@ -75,6 +80,9 @@ export function ResultsScreen({ plan, analysis, connection, onDeploy, onReset }:
         meta={meta}
         actions={
           <>
+            {hasDeployableFrontend(plan) && (connection.connected || notReady) && (
+              <VercelStatus connection={connection} onDisconnect={onDisconnect} onSaveToken={onSaveToken} showSetupHint />
+            )}
             <Button onClick={onReset}>Analyze another</Button>
             <Button look="primary" onClick={startDeploy} disabled={!deploy.canDeploy} title={deploy.reason}>
               {deploy.label} <Icon name="arrow" size={15} />
@@ -84,7 +92,18 @@ export function ResultsScreen({ plan, analysis, connection, onDeploy, onReset }:
       />
 
       <main className="mx-auto flex w-full max-w-[1320px] min-h-0 flex-1 flex-col gap-4 px-8 pb-8">
-        {deploy.reason && !notReady && (
+        {!notReady && needsVercelSignIn && (
+          <div
+            role="note"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-row border border-warn-line bg-warn-bg px-4 py-2.5 text-sm text-warn-text"
+          >
+            <span>
+              {deploy.reason ?? "Connect your Vercel account to deploy the website alongside your backend."}
+            </span>
+            <VercelStatus connection={connection} onDisconnect={onDisconnect} onSaveToken={onSaveToken} showSetupHint />
+          </div>
+        )}
+        {deploy.reason && !notReady && !needsVercelSignIn && (
           <p role="note" className="text-sm text-warn-text">{deploy.reason}</p>
         )}
         {notReady ? (

@@ -206,6 +206,7 @@ export function useDeployment(projectId: string | null) {
       try {
         const response = await fetch(`/api/deployments/${encodeURIComponent(deploymentId)}`);
         if (!response.ok) throw new Error("not found");
+        setUrlDeployment(deploymentId);
         listen(deploymentId, (await response.json()) as Deployment, true);
       } catch {
         setUrlDeployment(null);
@@ -245,4 +246,36 @@ export function useDeployment(projectId: string | null) {
   }, [closeStream]);
 
   return { deployment: state, start, resume, reset };
+}
+
+export type DeploymentHistoryItem = {
+  id: string;
+  projectId: string;
+  projectName: string;
+  status: Deployment["status"];
+  startedAt: string;
+  finishedAt?: string;
+  services: Array<{ role: DeployEvent["role"]; platform: DeployEvent["platform"]; url?: string }>;
+  error?: { message: string };
+};
+
+export function useDeploymentHistory() {
+  const [items, setItems] = useState<DeploymentHistoryItem[]>([]);
+
+  const refresh = useCallback(async () => {
+    try {
+      const response = await fetch("/api/deployments");
+      if (!response.ok) return;
+      const data = (await response.json()) as { deployments?: DeploymentHistoryItem[] };
+      if (Array.isArray(data.deployments)) setItems(data.deployments);
+    } catch {
+      // History is optional; ignore offline/network errors.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  return { items, refresh };
 }
