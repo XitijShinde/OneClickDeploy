@@ -13,7 +13,10 @@ const ALLOWED_COMMANDS: RegExp[] = [
   /^pip install -r [\w./-]+$/,
   /^python3? [\w./-]+\.py$/,
   /^gunicorn [\w.]+:\w+( --bind 0\.0\.0\.0:\$PORT)?$/,
+  // A Flask app factory: gunicorn 'app:create_app()' --bind 0.0.0.0:$PORT
+  /^gunicorn '[\w.]+:\w+\(\)' --bind 0\.0\.0\.0:\$PORT$/,
   /^uvicorn [\w.]+:\w+ --host 0\.0\.0\.0 --port \$PORT$/,
+  /^streamlit run [\w./-]+\.py --server\.port \$PORT --server\.address 0\.0\.0\.0$/,
 ];
 
 export function isAllowedCommand(command: string): boolean {

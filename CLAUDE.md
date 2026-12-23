@@ -54,6 +54,11 @@ The whole project is ours to change, `server/deploy/` included.
 - `server/analyzer/ai/ai.test.ts`: provider and Gemini tests
 - `server/analyzer/dockerfile.ts`: generates a Dockerfile from templates when a
   backend needs system packages. Fixed apt allowlist, never AI-written
+- `server/analyzer/aiStack.ts`: rules that label chatbot, RAG, agent, ML and
+  vision projects, and know AI key names
+- `server/analyzer/blueprint.ts`: reads a project's `render.yaml` within our
+  rules, and writes the downloadable one
+- `server/analyzer/aiml.test.ts`: AI/ML detection, checks, render.yaml and deploy tests
 - `server/deploy/github.ts`: creates the private bridge repo and pushes one
   folder to it with GitHub's Git Data API
 - `server/deploy/render.ts`: creates the Render service, polls the deploy, reads
@@ -212,7 +217,61 @@ Done:
   the stream reader accepts `
 ` line endings. Verified live: streamed
   explanation and enrichment both work
-- 255 passing tests, 1 skipped on Windows (symlinks)
+- **AI and ML projects** (branch `feature/ai-ml-support`):
+  - Rules label each project, such as "Chatbot using Groq" or "RAG app using
+    LangChain and FAISS", from its dependency files and imports. Streamlit and
+    Gradio are detected as Python backends with their own start commands
+  - 5 new readiness checks, 18 in total:
+    - API key written in the code (a blocker in a website, with the key masked)
+    - AI key or AI library used in the browser (blocker)
+    - torch, TensorFlow or Transformers too heavy for 512 MB (warning)
+    - Ollama, which can't run on a server (blocker)
+    - Chroma or FAISS saving its index to the wiped disk (warning)
+    - Gradio on its local defaults (blocker)
+  - AI provider keys are required: Deploy is off, on the page and on the
+    server, until they're typed. LangChain's implicit `OPENAI_API_KEY` is added
+    when only a backend could keep it private. Settings show "public · built
+    into the website" or "kept on the server"
+  - `render.yaml` is read: its build and start commands (only if allowlisted),
+    `healthCheckPath`, plain values such as `PYTHON_VERSION`, `sync: false`
+    secrets (asked for) and `generateValue` (a random 64-character hex value
+    made at deploy). A secret value written in the file is never used. Workers,
+    cron jobs, databases, disks, Key Value and paid plans are explained in
+    plain words and not created
+  - Every backend plan offers "Download render.yaml" in the Commands tab
+  - ML and heavy builds get 20 minutes instead of 10. A deploy whose site
+    doesn't answer within 90 s now fails with a diagnosis, instead of
+    reporting live
+  - 7 new known errors: Chroma's sqlite3, libGL (OpenCV), disk full, Gradio on
+    127.0.0.1, missing model file, rejected AI key, AI quota used up
+  - AI answers can no longer set a Dockerfile, runtime or render.yaml extras;
+    the runtime comes from the commands
+  - Render status checks retry a dropped connection twice. A dropped create
+    looks the service up by its unique name before asking again, so a blip
+    never makes two services. Nothing else that changes something is repeated
+  - Verified live on Render: `ai-ml-sklearn` (live in 85 s, `/predict`
+    answered "virginica" from the uploaded model.pkl), `ai-streamlit` (live in
+    101 s from its render.yaml, `/_stcore/health` said ok, the paid plan and
+    worker were refused) and `ai-chatbot-flask` (live, `/` answered). The
+    chatbot was deployed with no key; `/chat` was not tried with a real one
+  - Upload file limit is 95 MB, so model files fit; Flask `create_app()`
+    factories get a quoted, allowlisted start command
+  - 8 fixtures: `ai-chatbot-flask`, `ai-ml-sklearn`, `ai-rag-faiss`,
+    `ai-streamlit` (should deploy), and `broken-ai-key-browser`,
+    `broken-rag-chroma`, `broken-ml-torch`, `broken-gradio-port`
+- **Databases in the upload:**
+  - `isDataFile` (`config.ts`) covers SQLite files, journals, `.sql`, `.dump`,
+    `.bak` and `.bson`. Their contents never reach an AI, even when the AI
+    asks for them by name (`ai/context.ts`, `selectKeyFiles`, `diagnose.ts`)
+  - A 19th readiness check, `database-file`, warns about a SQLite file, or a
+    dump with rows, in the upload. It names the file and size only; a
+    schema-only `.sql` stays quiet
+  - For Postgres, MongoDB or MySQL, the settings the code reads to connect
+    (`DATABASE_URL`, `MONGO_URI`, `DB_PASSWORD` and so on) are required, like AI
+    keys, with a "free on Neon / Atlas" hint. Prisma's `env("...")` names in
+    `schema.prisma` are now collected
+  - Fixtures: `db-sqlite-data` (made-up users only), `db-postgres-prisma`
+- 295 passing tests, 1 skipped on Windows (symlinks)
 
 Not done:
 - "Connect Vercel" sign-in has only been tested with mocks: it needs a Vercel
@@ -222,7 +281,12 @@ Not done:
 - Analysis doesn't report progress inside the checks step, so there is no "7 / 12"
 - GitHub link import on the upload screen is a disabled placeholder
 - No Neon database creation: `DATABASE_URL` has to be set by hand
-- No GitHub import, live-site verifier, or automatic repair
+- No GitHub import or automatic repair. The live check only asks for any
+  reply under 500; it doesn't test the app's own routes
+- Deep learning (torch, TensorFlow, YOLO) is only warned about. There is no
+  CPU-only rewrite of requirements.txt and no paid-plan option
+- Docker projects the user wrote, background workers, cron jobs and websockets
+  beyond one web service are not deployed
 - No login for the site itself. Deploys are rate limited and uploads removed
   after an hour, but anyone who can reach the server can spend our GitHub and
   Render quota, and our Vercel quota while `ALLOW_DEV_VERCEL_TOKEN=true`
@@ -296,7 +360,7 @@ Not done:
   record. Additive only.
 - `shared/plan.ts` gained optional `enabledPlatforms`, stamped by `buildPlan`
   from `ENABLED_PLATFORMS`. Plans without it fall back to `plan.supported`.
-  The cache version is now 5, so plans saved before these fixes are redone.
+  The cache version is now 6, so plans saved before these fixes are redone.
 - Live steps come from rules, never AI, because they update on every line.
   The AI runs once per failed deploy, and never fixes the code itself: the user
   fixes it and uploads again.
@@ -310,10 +374,24 @@ Not done:
   server token (only with `ALLOW_DEV_VERCEL_TOKEN=true`).
 - Cleanup only deletes Vercel projects made with the server token, so a
   visitor's own sites are never touched.
-- The client lists the 13 readiness check names in `client/src/lib/checks.ts`
+- The client lists the 19 readiness check names in `client/src/lib/checks.ts`
   to show which passed. A new server check must be added there too.
 - Deploy step timings are stamped by the browser as events arrive, because the
   record doesn't store them; after a refresh, replayed steps show no time.
+- `shared/plan.ts` gained optional `healthCheckPath` and `fixedEnv` on each
+  service, and `aiProfile`, `mustSetEnvVars`, `generatedEnvVars` and
+  `renderYaml` on the plan. Additive only, agreed before the AI/ML work.
+- render.yaml is followed, never trusted: its commands go through the same
+  allowlist as the AI's, the plan is always free, and secret-looking values in
+  it are ignored. Render has no REST endpoint for Blueprints, so we deploy
+  through the normal API and offer the file as a download.
+- A blank AI key blocks Deploy, because the app would start and then fail on
+  its first message. A public (`VITE_`) key is never required: it is reported
+  as a blocker instead.
+- torch and TensorFlow are warnings, not blockers: a small CPU model can fit.
+- A database file in the upload is still deployed, because an app may need its
+  starting data. It is a warning, and its contents are never sent to an AI.
+  Migrations are not run yet.
 - The enrichment call may only **add** text. Severity, title and fix are copied
   from the rules, so the AI cannot remove or downgrade a blocker.
 

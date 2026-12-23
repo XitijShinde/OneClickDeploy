@@ -1,0 +1,6 @@
+{
+  "name": "db-postgres-prisma",
+  "private": true,
+  "scripts": { "start": "node server.js", "postinstall": "prisma generate" },
+  "dependencies": { "@prisma/client": "^5.20.0", "express": "^4.21.0", "prisma": "^5.20.0" }
+}

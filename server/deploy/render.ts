@@ -31,6 +31,7 @@ export type DeployRequest = {
   buildCommand: string | null;
   startCommand: string | null;
   dockerfilePath?: string;
+  healthCheckPath?: string; // From render.yaml: Render checks it before going live.
   envVars: Record<string, string>;
 };
 
@@ -98,20 +99,28 @@ function fail(result: ApiResponse, action: string): never {
 }
 
 export async function request(s: Settings, route: string, init: { method?: string; body?: unknown } = {}): Promise<ApiResponse> {
-  let response: Response;
-  try {
-    response = await s.fetchImpl(`${API_BASE}${route}`, {
-      method: init.method ?? "GET",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        authorization: `Bearer ${s.apiKey}`,
-      },
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
-    });
-  } catch {
-    throw new Error("We couldn't reach Render. Check your internet connection and try again.");
+  const method = init.method ?? "GET";
+  // A read is safe to repeat, so a dropped connection while polling is retried
+  // instead of ending a deploy that Render is still building. Anything that
+  // changes something is sent once, so it can never happen twice.
+  const attempts = method === "GET" ? 3 : 1;
+  let response: Response | null = null;
+  for (let attempt = 1; attempt <= attempts && !response; attempt++) {
+    try {
+      response = await s.fetchImpl(`${API_BASE}${route}`, {
+        method,
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          authorization: `Bearer ${s.apiKey}`,
+        },
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      });
+    } catch {
+      if (attempt < attempts) await sleep(Math.min(s.pollMs, 2_000) * attempt);
+    }
   }
+  if (!response) throw new Error("We couldn't reach Render. Check your internet connection and try again.");
 
   const text = await response.text().catch(() => "");
   let body: unknown = null;
@@ -174,6 +183,7 @@ function serviceBody(s: Settings, request: DeployRequest) {
       plan: "free",
       region: s.region,
       envSpecificDetails,
+      ...(request.healthCheckPath && /^\/[\w\-./]{0,100}$/.test(request.healthCheckPath) ? { healthCheckPath: request.healthCheckPath } : {}),
     },
   };
 }
@@ -255,8 +265,10 @@ async function watchDeploy(
  * Asks the deployed site for a reply. A free Render service sleeps when idle,
  * so the first request after a pause can take the better part of a minute.
  */
-export async function waitForSite(url: string, options: RenderOptions = {}, onStage?: OnStage): Promise<boolean> {
+// Returns null when the check is switched off (wakeTimeoutMs of 0).
+export async function waitForSite(url: string, options: RenderOptions = {}, onStage?: OnStage): Promise<boolean | null> {
   const s = settings(options);
+  if (s.wakeTimeoutMs <= 0) return null;
   const deadline = Date.now() + s.wakeTimeoutMs;
   let told = false;
 
@@ -313,6 +325,25 @@ async function useFallbackService(s: Settings, request_: DeployRequest, onStage:
   return s.fallbackServiceId;
 }
 
+/**
+ * Sends the create request. If the connection drops, Render may or may not
+ * have made the service, so we look it up by its unique name first and only
+ * ask again when it isn't there. That way a blip never makes two services.
+ */
+async function createService(s: Settings, body: ReturnType<typeof serviceBody>): Promise<ApiResponse> {
+  try {
+    return await request(s, "/services", { method: "POST", body });
+  } catch (error) {
+    await sleep(Math.min(s.pollMs, 2_000));
+    const found = await request(s, `/services?name=${encodeURIComponent(body.name)}&limit=20`);
+    const rows: any[] = found.ok && Array.isArray(found.body) ? found.body : [];
+    const existing = rows.map((row) => row?.service).find((service) => service?.name === body.name);
+    if (existing?.id) return { status: 201, ok: true, body: { service: existing } };
+    if (!found.ok) throw error;
+    return request(s, "/services", { method: "POST", body });
+  }
+}
+
 /** Creates a Render web service from a Git repository and waits for it to go live. */
 export async function deployToRender(
   deployRequest: DeployRequest,
@@ -326,7 +357,7 @@ export async function deployToRender(
   let sharedService = false;
   let note: string | undefined;
 
-  const created = await request(s, "/services", { method: "POST", body });
+  const created = await createService(s, body);
 
   if (created.ok) {
     serviceId = String(created.body?.service?.id ?? "");
@@ -347,12 +378,20 @@ export async function deployToRender(
 
   if (watched.status === "failed") {
     const logs = await fetchRecentLogs(serviceId, options);
-    onStage("failed", watched.failureStatus === "timed_out" ? "The deploy didn't finish in ten minutes." : "The deploy failed.");
+    const minutes = Math.round(s.timeoutMs / 60_000);
+    onStage("failed", watched.failureStatus === "timed_out" ? `The deploy didn't finish in ${minutes} minutes.` : "The deploy failed.");
     return { serviceId, url: null, status: "failed", sharedService, note, logs, failureStatus: watched.failureStatus };
   }
 
+  // Render calling it live isn't enough: the app has to answer. A site that
+  // only returns server errors, or nothing at all, counts as a failed deploy.
   const url = await serviceUrl(s, serviceId);
-  if (url) await waitForSite(url, options, onStage);
+  if (url && (await waitForSite(url, options, onStage)) === false) {
+    const logs = await fetchRecentLogs(serviceId, options);
+    const seconds = Math.round(s.wakeTimeoutMs / 1000);
+    onStage("failed", `Render started the backend, but it didn't answer within ${seconds} seconds.`);
+    return { serviceId, url, status: "failed", sharedService, note, logs, failureStatus: "not_answering" };
+  }
   onStage("live", url ? `The backend is live at ${url}` : "The backend is live.");
 
   return { serviceId, url, status: "live", sharedService, note };

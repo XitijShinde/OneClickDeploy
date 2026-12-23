@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { DeployEvent, DeploySummary, DeployedService, Diagnosis, FriendlyStage, LogLine, Plan, Service } from "../../shared/plan.js";
 import type { AiProvider } from "../analyzer/ai/index.js";
 import { pushProjectToGitHub, type GitHubOptions } from "./github.js";
@@ -73,6 +74,30 @@ export function splitEnvVars(plan: Plan, envVars: Record<string, string> = {}) {
   };
 }
 
+/**
+ * Everything the backend is started with: plain settings from render.yaml
+ * first, then what the user typed (and generated secrets), which win.
+ */
+export function backendEnv(service: Service | undefined, plan: Plan, envVars: Record<string, string> = {}): Record<string, string> {
+  const fixed = Object.fromEntries((service?.fixedEnv ?? []).map(({ key, value }) => [key, value]));
+  return { ...fixed, ...splitEnvVars(plan, envVars).backend };
+}
+
+/** A random value for each render.yaml "generateValue" setting the user left blank. */
+export function generatedValues(plan: Plan, typed: Record<string, string> = {}): Record<string, string> {
+  return Object.fromEntries(
+    (plan.generatedEnvVars ?? []).filter((key) => !typed[key]).map((key) => [key, randomBytes(32).toString("hex")]),
+  );
+}
+
+// Machine learning installs are big, so their builds get twice the time.
+const HEAVY_TIMEOUT_MS = 20 * 60_000;
+
+export function isHeavyBuild(plan: Plan): boolean {
+  const profile = plan.aiProfile;
+  return Boolean(profile && (profile.heavy.length > 0 || profile.kinds.includes("ml") || profile.kinds.includes("vision")));
+}
+
 /** What Render should be told to run, derived from the plan and nothing else. */
 function renderRuntimeOf(service: Service): "node" | "python" | "docker" {
   if (service.runtime === "docker") return "docker";
@@ -87,7 +112,7 @@ async function deployBackend(
   reporter: Reporter,
 ): Promise<{ deployed: DeployedService; failure?: DeployAllResult["error"] }> {
   const startedAt = Date.now();
-  const envVars = splitEnvVars(options.plan, options.envVars).backend;
+  const envVars = backendEnv(service, options.plan, options.envVars);
   const emit = (stage: DeployEvent["stage"], status: DeployEvent["status"], detail: string, url?: string) =>
     onEvent({ role: "backend", platform: "render", stage, status, detail, ...(url ? { url } : {}) });
   const logs = createLogSession({
@@ -124,6 +149,7 @@ async function deployBackend(
       buildCommand: renderBuildCommand(service.installCommand, service.buildCommand),
       startCommand: service.startCommand,
       dockerfilePath: service.dockerfilePath,
+      ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}),
       envVars,
     },
     // "live" is reported below instead, because only here do we have the URL.
@@ -132,6 +158,7 @@ async function deployBackend(
     },
     {
       ...options.render,
+      timeoutMs: options.render?.timeoutMs ?? (isHeavyBuild(options.plan) ? HEAVY_TIMEOUT_MS : undefined),
       onServiceCreated: (serviceId) => {
         // A little earlier than now, so the first lines aren't missed.
         follower = followRenderLogs(serviceId, new Date(Date.now() - 10_000), (raw) => logs.add(raw), {
@@ -285,7 +312,7 @@ async function allowFrontend(
   emit("starting", "running", "Telling your backend your website's address");
   try {
     // Render replaces the whole list, so the typed settings are sent again.
-    const envVars = { ...splitEnvVars(options.plan, options.envVars).backend, FRONTEND_URL: frontendUrl };
+    const envVars = { ...backendEnv(backendsOf(options.plan)[0], options.plan, options.envVars), FRONTEND_URL: frontendUrl };
     const result = await updateEnvAndRedeploy(serviceId, envVars, () => {}, options.render);
     if (result.status === "failed") {
       emit("failed", "failed", failed.message);
@@ -315,7 +342,10 @@ function successSummary(role: "backend" | "frontend", projectName: string, url: 
  * Deploys everything in the plan that we can deploy today, in the order the
  * plan needs, and reports every step as it happens.
  */
-export async function deployAll(options: DeployAllOptions, onEvent: OnEvent, reporter: Reporter = {}): Promise<DeployAllResult> {
+export async function deployAll(input: DeployAllOptions, onEvent: OnEvent, reporter: Reporter = {}): Promise<DeployAllResult> {
+  // Generated once, so the CORS restart keeps the same values. They travel
+  // with the typed settings, which also hides them in the logs.
+  const options = { ...input, envVars: { ...generatedValues(input.plan, input.envVars), ...input.envVars } };
   const services: DeployedService[] = [];
   const backends = backendsOf(options.plan);
   const frontends = frontendsOf(options.plan);

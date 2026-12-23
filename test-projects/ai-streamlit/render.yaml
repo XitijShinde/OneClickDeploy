@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: ask-gemini
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run streamlit_app.py --server.port $PORT --server.address 0.0.0.0
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+  - type: worker
+    name: nightly-report
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python report.py
