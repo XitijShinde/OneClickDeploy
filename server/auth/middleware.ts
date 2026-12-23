@@ -22,6 +22,8 @@ declare module "express-session" {
     uploadedProjectIds?: string[];
     // Supabase user ID bound to the browser's current Vercel OAuth session, if any.
     vercelOwnerUserId?: string;
+    // Temporary Supabase user ID captured right before redirecting to Vercel OAuth.
+    pendingVercelUserId?: string;
   }
 }
 

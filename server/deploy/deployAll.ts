@@ -1,5 +1,6 @@
 import type { DeployEvent, DeploySummary, DeployedService, Diagnosis, FriendlyStage, LogLine, Plan, Service } from "../../shared/plan.js";
 import type { AiProvider } from "../analyzer/ai/index.js";
+import { mapRenderStatus, type ComponentType, type NormalizedStatus, type Provider } from "../db/status.js";
 import { pushProjectToGitHub, type GitHubOptions } from "./github.js";
 import { diagnoseFailure } from "./logs/diagnose.js";
 import { followRenderLogs, type LogFollower } from "./logs/render.js";
@@ -34,6 +35,17 @@ export type DeployAllResult = {
 
 export type OnEvent = (event: DeployEvent) => void;
 
+export type ComponentUpdate = {
+  provider: Provider;
+  componentType: ComponentType;
+  status?: NormalizedStatus;
+  providerDeploymentId?: string | null;
+  providerResourceId?: string | null;
+  liveUrl?: string | null;
+  errorSummary?: string | null;
+  completedAt?: string | null;
+};
+
 // The friendlier events added for beginners. All optional, so a caller that
 // only wants the stage events can ignore them.
 export type Reporter = {
@@ -41,6 +53,7 @@ export type Reporter = {
   onStage?: (stage: FriendlyStage) => void;
   onDiagnosis?: (diagnosis: Diagnosis) => void;
   onSummary?: (summary: DeploySummary) => void;
+  onComponentUpdate?: (update: ComponentUpdate) => void;
 };
 
 // Render's stages, in the words the website shows.
@@ -85,6 +98,7 @@ async function deployBackend(
   options: DeployAllOptions,
   onEvent: OnEvent,
   reporter: Reporter,
+  deferLive = false,
 ): Promise<{ deployed: DeployedService; failure?: DeployAllResult["error"] }> {
   const startedAt = Date.now();
   const envVars = splitEnvVars(options.plan, options.envVars).backend;
@@ -100,6 +114,7 @@ async function deployBackend(
 
   // 1. Copy the backend folder into a private repository, because Render can
   //    only deploy from Git.
+  reporter.onComponentUpdate?.({ provider: "render", componentType: "backend", status: "queued" });
   logs.stage("code", "Getting your code ready");
   emit("pushing", "running", "Copying your backend into a private repository");
   const push = await pushProjectToGitHub(options.projectDir, service.rootDirectory, options.projectName, {
@@ -128,15 +143,37 @@ async function deployBackend(
     },
     // "live" is reported below instead, because only here do we have the URL.
     (stage, detail) => {
-      if (stage !== "live") emit(stage, stage === "failed" ? "failed" : "running", STAGE_DETAIL[stage] ?? detail);
+      if (stage !== "live") {
+        emit(stage, stage === "failed" ? "failed" : "running", STAGE_DETAIL[stage] ?? detail);
+        if (stage === "building" || stage === "starting" || stage === "waking") {
+          reporter.onComponentUpdate?.({
+            provider: "render",
+            componentType: "backend",
+            status: mapRenderStatus(stage),
+          });
+        }
+      }
     },
     {
       ...options.render,
       onServiceCreated: (serviceId) => {
+        reporter.onComponentUpdate?.({
+          provider: "render",
+          componentType: "backend",
+          status: "building",
+          providerResourceId: serviceId,
+        });
         // A little earlier than now, so the first lines aren't missed.
         follower = followRenderLogs(serviceId, new Date(Date.now() - 10_000), (raw) => logs.add(raw), {
           ...options.render,
           intervalMs: options.logPollMs,
+        });
+      },
+      onDeployCreated: (deployId) => {
+        reporter.onComponentUpdate?.({
+          provider: "render",
+          componentType: "backend",
+          providerDeploymentId: deployId,
         });
       },
     },
@@ -150,6 +187,13 @@ async function deployBackend(
   // exists by now, so it is still recorded for the cleanup command.
   if (result instanceof Error) {
     emit("failed", "failed", result.message.slice(0, 300));
+    reporter.onComponentUpdate?.({
+      provider: "render",
+      componentType: "backend",
+      status: "failed",
+      errorSummary: result.message,
+      completedAt: new Date().toISOString(),
+    });
     return {
       deployed: { role: "backend", platform: "render", repoName: push.repoName },
       failure: { message: result.message.slice(0, 600), logs: [] },
@@ -178,12 +222,34 @@ async function deployBackend(
       cacheDir: options.cacheDir,
     });
     reporter.onDiagnosis?.(diagnosis);
+    const terminalStatus =
+      result.failureStatus === "canceled" || result.failureStatus === "deactivated"
+        ? "cancelled"
+        : "failed";
+    reporter.onComponentUpdate?.({
+      provider: "render",
+      componentType: "backend",
+      status: terminalStatus,
+      providerResourceId: result.serviceId,
+      ...(result.deployId ? { providerDeploymentId: result.deployId } : {}),
+      errorSummary: diagnosis.headline,
+      completedAt: new Date().toISOString(),
+    });
     return {
       deployed,
       failure: { message: diagnosis.headline, explanation: diagnosis.whatHappened, logs: diagnosis.errorLines ?? [] },
     };
   }
 
+  reporter.onComponentUpdate?.({
+    provider: "render",
+    componentType: "backend",
+    status: deferLive ? "deploying" : "live",
+    providerResourceId: result.serviceId,
+    ...(result.deployId ? { providerDeploymentId: result.deployId } : {}),
+    liveUrl: result.url ?? null,
+    ...(deferLive ? {} : { completedAt: new Date().toISOString() }),
+  });
   logs.stage("live", "Your app is live");
   emit("live", "done", result.url ? `Live at ${result.url}` : "Live", result.url ?? undefined);
   reporter.onSummary?.(successSummary("backend", options.projectName, result.url, startedAt));
@@ -209,6 +275,7 @@ async function deployFrontend(
     onStage: reporter.onStage,
   });
 
+  reporter.onComponentUpdate?.({ provider: "vercel", componentType: "frontend", status: "queued" });
   emit("pushing", "running", "Uploading your website to Vercel");
   logs.stage("code", "Getting your code ready");
 
@@ -218,9 +285,23 @@ async function deployFrontend(
 
   const result = await deployToVercel(
     { projectDir: options.projectDir, projectName: options.projectName, service, env },
-    vercel,
     {
-      onUploaded: () => emit("building", "running", "Installing and building your website"),
+      ...vercel,
+      onDeploymentCreated: (deploymentId, projectName) => {
+        reporter.onComponentUpdate?.({
+          provider: "vercel",
+          componentType: "frontend",
+          status: "building",
+          providerDeploymentId: deploymentId,
+          providerResourceId: projectName,
+        });
+      },
+    },
+    {
+      onUploaded: () => {
+        emit("building", "running", "Installing and building your website");
+        reporter.onComponentUpdate?.({ provider: "vercel", componentType: "frontend", status: "building" });
+      },
       onLines: (raw) => logs.add(raw),
     },
   );
@@ -246,12 +327,30 @@ async function deployFrontend(
     });
     reporter.onDiagnosis?.(diagnosis);
     emit("failed", "failed", "The website didn't build");
+    reporter.onComponentUpdate?.({
+      provider: "vercel",
+      componentType: "frontend",
+      status: "failed",
+      providerResourceId: result.projectName,
+      ...(result.deploymentId ? { providerDeploymentId: result.deploymentId } : {}),
+      errorSummary: diagnosis.headline,
+      completedAt: new Date().toISOString(),
+    });
     return {
       deployed,
       failure: { message: diagnosis.headline, explanation: diagnosis.whatHappened, logs: diagnosis.errorLines ?? [] },
     };
   }
 
+  reporter.onComponentUpdate?.({
+    provider: "vercel",
+    componentType: "frontend",
+    status: "live",
+    providerResourceId: result.projectName,
+    ...(result.deploymentId ? { providerDeploymentId: result.deploymentId } : {}),
+    liveUrl: result.url ?? null,
+    completedAt: new Date().toISOString(),
+  });
   logs.stage("live", "Your app is live");
   emit(
     "live",
@@ -325,6 +424,13 @@ export async function deployAll(options: DeployAllOptions, onEvent: OnEvent, rep
     const message = (error instanceof Error ? error.message : String(error)).slice(0, 600);
     const platform = role === "backend" ? "render" : "vercel";
     onEvent({ role, platform, stage: "failed", status: "failed", detail: message.slice(0, 300) });
+    reporter.onComponentUpdate?.({
+      provider: platform,
+      componentType: role,
+      status: "failed",
+      errorSummary: message,
+      completedAt: new Date().toISOString(),
+    });
     return { status: "failed" as const, services, error: { message, logs: [] } };
   };
 
@@ -334,9 +440,10 @@ export async function deployAll(options: DeployAllOptions, onEvent: OnEvent, rep
   }
 
   // Step 1: the backend.
+  const willWaitForCors = backends.length > 0 && frontends.length > 0 && Boolean(options.vercel);
   for (const service of backends) {
     try {
-      const { deployed, failure } = await deployBackend(service, options, onEvent, reporter);
+      const { deployed, failure } = await deployBackend(service, options, onEvent, reporter, willWaitForCors);
       services.push(deployed);
       if (failure) return { status: "failed", services, error: failure };
     } catch (error) {
@@ -344,6 +451,18 @@ export async function deployAll(options: DeployAllOptions, onEvent: OnEvent, rep
     }
   }
   const backend = services.find((service) => service.role === "backend");
+  const finalizeDeferredBackendLive = () => {
+    if (willWaitForCors && backend?.serviceId) {
+      reporter.onComponentUpdate?.({
+        provider: "render",
+        componentType: "backend",
+        status: "live",
+        providerResourceId: backend.serviceId,
+        liveUrl: backend.url ?? null,
+        completedAt: new Date().toISOString(),
+      });
+    }
+  };
 
   // Step 2: the frontend, built with the backend's address.
   for (const service of frontends) {
@@ -360,8 +479,12 @@ export async function deployAll(options: DeployAllOptions, onEvent: OnEvent, rep
     try {
       const { deployed, failure } = await deployFrontend(service, options.vercel, backend?.url, options, onEvent, reporter);
       if (deployed) services.push(deployed);
-      if (failure) return { status: "failed", services, error: failure };
+      if (failure) {
+        finalizeDeferredBackendLive();
+        return { status: "failed", services, error: failure };
+      }
     } catch (error) {
+      finalizeDeferredBackendLive();
       return failedStep("frontend", error);
     }
   }
@@ -370,7 +493,20 @@ export async function deployAll(options: DeployAllOptions, onEvent: OnEvent, rep
   const frontendUrl = services.find((service) => service.role === "frontend")?.url;
   if (backend?.serviceId && frontendUrl) {
     const failure = await allowFrontend(backend.serviceId, frontendUrl, backend.url, options, onEvent);
-    if (failure) return { status: "failed", services, error: failure };
+    if (failure) {
+      reporter.onComponentUpdate?.({
+        provider: "render",
+        componentType: "backend",
+        status: "failed",
+        providerResourceId: backend.serviceId,
+        errorSummary: failure.message,
+        completedAt: new Date().toISOString(),
+      });
+      return { status: "failed", services, error: failure };
+    }
+    finalizeDeferredBackendLive();
+  } else {
+    finalizeDeferredBackendLive();
   }
 
   if (options.plan.services.some((service) => service.role === "database") && !options.envVars?.DATABASE_URL) {

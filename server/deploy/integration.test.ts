@@ -3,9 +3,19 @@ import http from "node:http";
 import express from "express";
 import session from "express-session";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createAuthRouter } from "../auth/routes.js";
+import type { AuthUser } from "../auth/supabase.js";
 import { decryptString, encryptString, parseEncryptionKey } from "./crypto.js";
 import { createIntegrationRouter, type IntegrationConfig } from "./integration.js";
 import { EncryptedTokenStore } from "./tokenStore.js";
+
+const ALICE: AuthUser = { id: "usr-alice", email: "alice@example.com", name: "Alice", avatarUrl: null, providers: ["google"] };
+const BOB: AuthUser = { id: "usr-bob", email: "bob@example.com", name: "Bob", avatarUrl: null, providers: ["email"] };
+const mockVerifyToken = async (token: string): Promise<AuthUser | null> => {
+  if (token === "alice-token") return ALICE;
+  if (token === "bob-token") return BOB;
+  return null;
+};
 
 const originalFetch = globalThis.fetch;
 const servers: http.Server[] = [];
@@ -31,11 +41,13 @@ async function startIntegrationApp(tokenStore: EncryptedTokenStore) {
       cookie: { httpOnly: true, sameSite: "lax" },
     }),
   );
+  app.use("/api", createAuthRouter("/tmp/unused-ocd-test", { verifyToken: mockVerifyToken }));
   app.use(
     "/api",
     createIntegrationRouter({
       tokenStore,
       getConfig: () => testConfig,
+      verifyToken: mockVerifyToken,
     }),
   );
 
@@ -185,5 +197,81 @@ describe("Vercel Integration routes", () => {
       headers: { Cookie: sessionCookie },
     });
     expect(await meAfter.json()).toEqual({ canConnect: true, connected: false, allowPastedToken: false });
+  });
+
+  it("binds a Vercel OAuth connection to the preparing Supabase user and hides it from others", async () => {
+    const key = parseEncryptionKey(testKeyHex);
+    const store = new EncryptedTokenStore(key);
+    const baseUrl = await startIntegrationApp(store);
+
+    const prepRes = await originalFetch(`${baseUrl}/api/auth/vercel/prepare`, {
+      method: "POST",
+      headers: { Authorization: "Bearer alice-token" },
+    });
+    expect(prepRes.status).toBe(200);
+    const sessionCookie = (prepRes.headers.get("set-cookie") ?? "").split(";")[0];
+    expect(sessionCookie).toBeTruthy();
+
+    const installRes = await originalFetch(`${baseUrl}/api/integrations/vercel/install`, {
+      redirect: "manual",
+      headers: { Cookie: sessionCookie },
+    });
+    const installUrl = new URL(installRes.headers.get("location")!);
+    const state = installUrl.searchParams.get("state")!;
+    const stateCookie = (installRes.headers.get("set-cookie") ?? "").split(";")[0];
+
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ access_token: "int_tok_alice", installation_id: "icfg_alice_bind", team_id: null }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ user: { name: "Alice Vercel" } }), { status: 200 }),
+      ) as unknown as typeof fetch;
+
+    const cbRes = await originalFetch(
+      `${baseUrl}/api/integrations/vercel/callback?code=code_alice&state=${encodeURIComponent(state)}`,
+      { redirect: "manual", headers: { Cookie: `${sessionCookie}; ${stateCookie}` } },
+    );
+    expect(cbRes.status).toBe(302);
+
+    // Alice sees her Vercel connection.
+    const aliceMe = await originalFetch(`${baseUrl}/api/me`, {
+      headers: { Cookie: sessionCookie, Authorization: "Bearer alice-token" },
+    });
+    expect(await aliceMe.json()).toMatchObject({ connected: true, accountName: "Alice Vercel" });
+
+    // Bob (and unauthenticated callers) cannot see or reuse Alice's connection.
+    const bobMe = await originalFetch(`${baseUrl}/api/me`, {
+      headers: { Cookie: sessionCookie, Authorization: "Bearer bob-token" },
+    });
+    expect(await bobMe.json()).toMatchObject({ connected: false, canConnect: true });
+
+    const anonMe = await originalFetch(`${baseUrl}/api/me`, {
+      headers: { Cookie: sessionCookie },
+    });
+    expect(await anonMe.json()).toMatchObject({ connected: false, canConnect: true });
+  });
+
+  it("redirects browser clients back with vercel_error=cancelled when OAuth is denied", async () => {
+    const key = parseEncryptionKey(testKeyHex);
+    const store = new EncryptedTokenStore(key);
+    const baseUrl = await startIntegrationApp(store);
+
+    const htmlRes = await originalFetch(
+      `${baseUrl}/api/integrations/vercel/callback?error=access_denied`,
+      { redirect: "manual", headers: { Accept: "text/html" } },
+    );
+    expect(htmlRes.status).toBe(302);
+    expect(htmlRes.headers.get("location")).toBe("http://localhost:5173/?vercel_error=cancelled");
+
+    const jsonRes = await originalFetch(
+      `${baseUrl}/api/integrations/vercel/callback?error=access_denied`,
+      { redirect: "manual", headers: { Accept: "application/json" } },
+    );
+    expect(jsonRes.status).toBe(400);
   });
 });

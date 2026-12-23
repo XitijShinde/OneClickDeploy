@@ -18,6 +18,8 @@ export type RenderOptions = {
   wakeTimeoutMs?: number;
   // Called as soon as the service exists, so its logs can be followed.
   onServiceCreated?: (serviceId: string) => void;
+  // Called as soon as Render reports the deploy ID for persistence tracking.
+  onDeployCreated?: (deployId: string) => void;
 };
 
 export type RenderRuntime = "node" | "python" | "docker";
@@ -39,6 +41,7 @@ export type OnStage = (stage: RenderStage, detail: string) => void;
 
 export type RenderResult = {
   serviceId: string;
+  deployId?: string;
   url: string | null;
   status: "live" | "failed";
   sharedService: boolean;
@@ -223,20 +226,26 @@ async function watchDeploy(
   serviceId: string,
   onStage: OnStage,
   alreadyReported: RenderStage | null = null,
-): Promise<{ status: "live" | "failed"; failureStatus?: string }> {
+  onDeployCreated?: (deployId: string) => void,
+): Promise<{ status: "live" | "failed"; deployId?: string; failureStatus?: string }> {
   const deadline = Date.now() + s.timeoutMs;
   // The caller has usually announced "building" already, so don't repeat it.
   let reported: RenderStage | null = alreadyReported;
+  let seenDeployId: string | undefined;
 
   while (Date.now() < deadline) {
     const deploy = await latestDeploy(s, serviceId);
     const status = deploy?.status ?? "";
+    if (deploy?.id && !seenDeployId) {
+      seenDeployId = deploy.id;
+      onDeployCreated?.(deploy.id);
+    }
 
     if (status === "live") {
-      return { status: "live" };
+      return { status: "live", deployId: seenDeployId };
     }
     if (FAILED.has(status)) {
-      return { status: "failed", failureStatus: status };
+      return { status: "failed", deployId: seenDeployId, failureStatus: status };
     }
 
     const stage: RenderStage = STARTING.has(status) ? "starting" : "building";
@@ -248,7 +257,7 @@ async function watchDeploy(
     await sleep(s.pollMs);
   }
 
-  return { status: "failed", failureStatus: "timed_out" };
+  return { status: "failed", deployId: seenDeployId, failureStatus: "timed_out" };
 }
 
 /**
@@ -343,19 +352,19 @@ export async function deployToRender(
   }
 
   options.onServiceCreated?.(serviceId);
-  const watched = await watchDeploy(s, serviceId, onStage, "building");
+  const watched = await watchDeploy(s, serviceId, onStage, "building", options.onDeployCreated);
 
   if (watched.status === "failed") {
     const logs = await fetchRecentLogs(serviceId, options);
     onStage("failed", watched.failureStatus === "timed_out" ? "The deploy didn't finish in ten minutes." : "The deploy failed.");
-    return { serviceId, url: null, status: "failed", sharedService, note, logs, failureStatus: watched.failureStatus };
+    return { serviceId, deployId: watched.deployId, url: null, status: "failed", sharedService, note, logs, failureStatus: watched.failureStatus };
   }
 
   const url = await serviceUrl(s, serviceId);
   if (url) await waitForSite(url, options, onStage);
   onStage("live", url ? `The backend is live at ${url}` : "The backend is live.");
 
-  return { serviceId, url, status: "live", sharedService, note };
+  return { serviceId, deployId: watched.deployId, url, status: "live", sharedService, note };
 }
 
 /** Sets environment variables on an existing service and deploys it again. */

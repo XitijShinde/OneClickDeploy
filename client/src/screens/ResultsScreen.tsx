@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Finding, Plan, Service } from "../../../shared/plan";
 import { TopBar } from "../components/TopBar";
+import { VercelStatus } from "../components/VercelStatus";
 import {
   Button,
   Card,
@@ -32,13 +33,19 @@ import {
   settingsToAsk,
   warningsOf,
 } from "../lib/plan";
-import { canDeployTo } from "../lib/platforms";
+import { canDeployTo, hasDeployableFrontend } from "../lib/platforms";
 import type { VercelConnection } from "../lib/vercel";
 
 type Props = {
   plan: Plan;
   analysis: Analysis;
   connection: VercelConnection;
+  vercelLoading?: boolean;
+  vercelConnecting?: boolean;
+  vercelError?: string | null;
+  onConnectVercel?: () => void;
+  onDisconnectVercel?: () => void;
+  onSaveVercelToken?: (token: string) => Promise<string | null>;
   resumedAfterLogin?: boolean;
   onDeploy: (env: Record<string, string>) => void;
   onReset: () => void;
@@ -50,7 +57,20 @@ const MOCK_UI = import.meta.env.VITE_MOCK_UI === "true";
 
 // One screen, two looks: the same plan picks the "ready" or "needs fixes"
 // layout from readiness.verdict.
-export function ResultsScreen({ plan, analysis, connection, resumedAfterLogin = false, onDeploy, onReset }: Props) {
+export function ResultsScreen({
+  plan,
+  analysis,
+  connection,
+  vercelLoading = false,
+  vercelConnecting = false,
+  vercelError = null,
+  onConnectVercel,
+  onDisconnectVercel = () => {},
+  onSaveVercelToken,
+  resumedAfterLogin = false,
+  onDeploy,
+  onReset,
+}: Props) {
   const [values, setValues] = useState<Record<string, string>>({});
   const findings = plan.readiness?.findings ?? [];
   const notReady = plan.readiness?.verdict === "not_ready";
@@ -68,6 +88,8 @@ export function ResultsScreen({ plan, analysis, connection, resumedAfterLogin = 
     .filter(Boolean)
     .join(" · ");
 
+  const needsVercelSignIn = !connection.connected && hasDeployableFrontend(plan);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <TopBar
@@ -76,6 +98,17 @@ export function ResultsScreen({ plan, analysis, connection, resumedAfterLogin = 
         meta={meta}
         actions={
           <>
+            {hasDeployableFrontend(plan) && (connection.connected || notReady) && (
+              <VercelStatus
+                connection={connection}
+                loading={vercelLoading}
+                connecting={vercelConnecting}
+                onConnect={onConnectVercel}
+                onDisconnect={onDisconnectVercel}
+                onSaveToken={onSaveVercelToken}
+                showSetupHint
+              />
+            )}
             <Button onClick={onReset}>Analyze another</Button>
             <Button look="primary" onClick={startDeploy} disabled={!deploy.canDeploy} title={deploy.reason}>
               {deploy.label} <Icon name="arrow" size={15} />
@@ -91,11 +124,41 @@ export function ResultsScreen({ plan, analysis, connection, resumedAfterLogin = 
             className="rounded-row border border-line-strong bg-surface-2 px-4 py-2.5 text-sm text-text"
           >
             {asked.length > 0
-              ? "You're signed in. Please re-enter any environment variable values in the Env variables tab before clicking Deploy — we don't store them across login."
-              : "You're signed in. Review your project details and click Deploy when you're ready."}
+              ? "Please re-enter any environment variable values in the Env variables tab before clicking Deploy — we don't store them across redirects."
+              : connection.connected
+                ? "Vercel is connected. Review your project details and click Deploy when you're ready."
+                : "You're signed in. Review your project details and click Deploy when you're ready."}
           </p>
         )}
-        {deploy.reason && !notReady && (
+        {vercelError && (
+          <p
+            role="alert"
+            className="rounded-row border border-bad-line bg-bad-bg px-4 py-2.5 text-sm text-bad-text"
+          >
+            {vercelError}
+          </p>
+        )}
+        {!notReady && needsVercelSignIn && (
+          <div
+            role="note"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-row border border-warn-line bg-warn-bg px-4 py-2.5 text-sm text-warn-text"
+          >
+            <span>
+              {deploy.reason ??
+                "Connect your Vercel account to deploy the website alongside your backend."}
+            </span>
+            <VercelStatus
+              connection={connection}
+              loading={vercelLoading}
+              connecting={vercelConnecting}
+              onConnect={onConnectVercel}
+              onDisconnect={onDisconnectVercel}
+              onSaveToken={onSaveVercelToken}
+              showSetupHint
+            />
+          </div>
+        )}
+        {deploy.reason && !notReady && !needsVercelSignIn && (
           <p role="note" className="text-sm text-warn-text">{deploy.reason}</p>
         )}
         {notReady ? (

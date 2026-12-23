@@ -56,6 +56,19 @@ export function createAuthRouter(dataDir: string, authOptions: AuthMiddlewareOpt
     res.json({ ok: true, projectId: id });
   });
 
+  // Binds an upcoming Vercel OAuth install redirect to the verified Supabase
+  // user so another account on the same browser cannot inherit the connection.
+  router.post("/auth/vercel/prepare", requireAuth, (req, res) => {
+    if (!req.session) {
+      res.json({ ok: true });
+      return;
+    }
+    req.session.pendingVercelUserId = req.authUser!.id;
+    req.session.save(() => {
+      res.json({ ok: true });
+    });
+  });
+
   // Clears session-scoped uploaded project ownership on sign-out without
   // globally uninstalling the user's Vercel integration.
   router.post("/auth/logout", (req, res) => {
@@ -64,6 +77,7 @@ export function createAuthRouter(dataDir: string, authOptions: AuthMiddlewareOpt
       return;
     }
     delete req.session.uploadedProjectIds;
+    delete req.session.pendingVercelUserId;
     // Clear Vercel session reference if it belonged to a signed-in user so a
     // subsequent user on a shared browser cannot accidentally inherit it.
     if (req.session.vercelOwnerUserId) {
