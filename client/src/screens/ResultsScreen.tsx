@@ -41,6 +41,8 @@ import {
 } from "../lib/plan";
 import { canDeployTo, hasDeployableFrontend } from "../lib/platforms";
 import type { VercelConnection } from "../lib/vercel";
+import { PreviousProjectBanner } from "../components/PreviousProjectBanner";
+import type { PreviousProject, UpdateChoice } from "../lib/previousProject";
 
 type Props = {
   plan: Plan;
@@ -53,6 +55,10 @@ type Props = {
   onDisconnectVercel?: () => void;
   onSaveVercelToken?: (token: string) => Promise<string | null>;
   resumedAfterLogin?: boolean;
+  previous?: PreviousProject | null; // An earlier version the user already deployed.
+  checkingPrevious?: boolean;
+  updateChoice?: UpdateChoice;
+  onChooseUpdate?: (choice: UpdateChoice) => void;
   onDeploy: (env: Record<string, string>) => void;
   onReset: () => void;
 };
@@ -74,13 +80,20 @@ export function ResultsScreen({
   onDisconnectVercel = () => {},
   onSaveVercelToken,
   resumedAfterLogin = false,
+  previous = null,
+  checkingPrevious = false,
+  updateChoice = null,
+  onChooseUpdate = () => {},
   onDeploy,
   onReset,
 }: Props) {
   const [values, setValues] = useState<Record<string, string>>({});
   const findings = plan.readiness?.findings ?? [];
   const notReady = plan.readiness?.verdict === "not_ready";
-  const deploy = deployPlanOf(plan, connection.connected, missingRequired(plan, values));
+  const updating = previous !== null && updateChoice === "update";
+  // An update keeps saved settings, so blanks are fine; the server checks them.
+  const deploy = deployPlanOf(plan, connection.connected, updating ? [] : missingRequired(plan, values));
+  const mustChoose = previous !== null && updateChoice === null;
   const asked = settingsToAsk(plan);
 
   const startDeploy = () => {
@@ -116,8 +129,8 @@ export function ResultsScreen({
               />
             )}
             <Button onClick={onReset}>Analyze another</Button>
-            <Button look="primary" onClick={startDeploy} disabled={!deploy.canDeploy} title={deploy.reason}>
-              {deploy.label} <Icon name="arrow" size={15} />
+            <Button look="primary" onClick={startDeploy} disabled={!deploy.canDeploy || mustChoose || checkingPrevious} title={deploy.reason ?? (mustChoose ? "Choose whether to update your existing project first." : undefined)}>
+              {updating ? "Update project" : deploy.label} <Icon name="arrow" size={15} />
             </Button>
           </>
         }
@@ -136,6 +149,7 @@ export function ResultsScreen({
                 : "You're signed in. Review your project details and click Deploy when you're ready."}
           </p>
         )}
+        {previous && !notReady && <PreviousProjectBanner previous={previous} choice={updateChoice} onChoose={onChooseUpdate} />}
         {vercelError && (
           <p
             role="alert"
@@ -165,7 +179,7 @@ export function ResultsScreen({
             />
           </div>
         )}
-        {deploy.reason && !notReady && !needsVercelSignIn && (
+        {deploy.reason && !mustChoose && !notReady && !needsVercelSignIn && (
           <p role="note" className="text-sm text-warn-text">{deploy.reason}</p>
         )}
         {notReady ? (

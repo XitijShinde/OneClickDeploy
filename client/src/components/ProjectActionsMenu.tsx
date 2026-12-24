@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
+import { setSavedProjectId } from "../lib/analysis";
+import { saveUpdateTarget } from "../lib/previousProject";
 import { Button, Spinner } from "./ui";
 
 export type ProjectModalKind = "redeploy" | "rename" | "archive" | "restore" | "delete" | null;
@@ -12,6 +14,16 @@ export type ProjectActionCallbacks = {
   onDeleteVercel: (confirmName: string) => Promise<void>;
   onSync?: () => Promise<void>;
 };
+
+/** Opens the upload page, set to update this project instead of making a new one. */
+export function useUploadNewVersion(project: { id: string; name: string }) {
+  const navigate = useNavigate();
+  return () => {
+    setSavedProjectId(null); // Otherwise the last upload would open instead.
+    saveUpdateTarget({ id: project.id, name: project.name });
+    navigate("/");
+  };
+}
 
 export function ProjectActionsMenu({
   projectId,
@@ -34,6 +46,7 @@ export function ProjectActionsMenu({
   busy: boolean;
   callbacks: ProjectActionCallbacks;
 }) {
+  const uploadNewVersion = useUploadNewVersion({ id: projectId, name: projectName });
   const [menuOpen, setMenuOpen] = useState(false);
   const [modal, setModal] = useState<ProjectModalKind>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -117,14 +130,25 @@ export function ProjectActionsMenu({
               </button>
             )}
 
+            {!isArchived && !isDeletedOnProvider && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={uploadNewVersion}
+                className="flex w-full cursor-pointer items-center rounded-md px-3 py-2 text-left text-xs text-accent transition-colors hover:bg-surface-2"
+              >
+                Upload new version
+              </button>
+            )}
+
             {hasVercel && !isArchived && !isDeletedOnProvider && (
               <button
                 type="button"
                 role="menuitem"
                 onClick={() => openModal("redeploy")}
-                className="flex w-full cursor-pointer items-center rounded-md px-3 py-2 text-left text-xs text-accent transition-colors hover:bg-surface-2"
+                className="flex w-full cursor-pointer items-center rounded-md px-3 py-2 text-left text-xs text-text transition-colors hover:bg-surface-2"
               >
-                Redeploy on Vercel
+                Rebuild same code
               </button>
             )}
 
@@ -247,7 +271,7 @@ export function ProjectActionModal({
 
   const title =
     kind === "redeploy"
-      ? "Redeploy on Vercel"
+      ? "Rebuild same code"
       : kind === "rename"
         ? "Rename project"
         : kind === "archive"
@@ -278,7 +302,7 @@ export function ProjectActionModal({
               <span className="font-medium text-text">{projectName}</span>.
             </p>
             <p className="rounded-row border border-line bg-surface-2 px-3 py-2 text-xs text-muted">
-              Redeployment uses the source already stored on Vercel — it does not include changed local files. To deploy updated code, upload a new ZIP from the homepage.
+              This uses the code already stored on Vercel. If you changed your code, choose "Upload new version" instead.
             </p>
           </div>
         )}
@@ -383,7 +407,7 @@ export function ProjectActionModal({
               {submitting && <Spinner />}
               <span>
                 {kind === "redeploy"
-                  ? "Confirm redeploy"
+                  ? "Rebuild"
                   : kind === "rename"
                     ? "Save name"
                     : kind === "archive"

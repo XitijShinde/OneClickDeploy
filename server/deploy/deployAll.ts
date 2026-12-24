@@ -15,6 +15,12 @@ import { deployToVercel, type VercelDeployOptions } from "./vercelDeploy.js";
 //   3. the backend is told the frontend's address, so CORS lets the real site in
 // A part we can't deploy reports itself as skipped rather than going quiet.
 
+/** Where the project already runs, when a deploy updates it instead of making a new one. */
+export type UpdateTarget = {
+  vercel?: { id: string; name: string };
+  render?: { serviceId: string; repoName: string; branch: string; frontendUrl?: string };
+};
+
 export type DeployAllOptions = {
   projectDir: string;
   projectName: string;
@@ -23,6 +29,7 @@ export type DeployAllOptions = {
   render?: RenderOptions;
   vercel?: VercelDeployOptions | null; // Null when no Vercel account is connected.
   envVars?: Record<string, string>; // Settings the user typed on the page.
+  target?: UpdateTarget;
   provider?: AiProvider | null;
   cacheDir?: string; // Where AI diagnoses are cached by log hash.
   logPollMs?: number;
@@ -130,7 +137,12 @@ async function deployBackend(
   deferLive = false,
 ): Promise<{ deployed: DeployedService; failure?: DeployAllResult["error"] }> {
   const startedAt = Date.now();
-  const envVars = backendEnv(service, options.plan, options.envVars);
+  const target = options.target?.render;
+  // An update keeps letting the live website in while the new code goes up.
+  const envVars = {
+    ...(target?.frontendUrl ? { FRONTEND_URL: target.frontendUrl } : {}),
+    ...backendEnv(service, options.plan, options.envVars),
+  };
   const backendSecrets = [
     ...Object.values(options.envVars ?? {}),
     options.render?.apiKey ?? process.env.RENDER_API_KEY ?? "",
@@ -162,6 +174,7 @@ async function deployBackend(
     ...options.github,
     // A generated Dockerfile only exists in the plan, so it is added here.
     extraFiles: service.dockerfile ? [{ path: service.dockerfilePath ?? "Dockerfile", content: service.dockerfile }] : [],
+    ...(target ? { existingRepo: { name: target.repoName, branch: target.branch } } : {}),
   });
   emit("pushing", "done", `Copied ${push.fileCount} file(s)`);
 
@@ -198,6 +211,7 @@ async function deployBackend(
     },
     {
       ...options.render,
+      ...(target ? { existingServiceId: target.serviceId } : {}),
       timeoutMs: options.render?.timeoutMs ?? (isHeavyBuild(options.plan) ? HEAVY_TIMEOUT_MS : undefined),
       onServiceCreated: (serviceId) => {
         reporter.onComponentUpdate?.({
@@ -339,6 +353,7 @@ async function deployFrontend(
     { projectDir: options.projectDir, projectName: options.projectName, service, env },
     {
       ...vercel,
+      existingProject: options.target?.vercel,
       onDeploymentCreated: (deploymentId, projectName, projectId) => {
         reporter.onComponentUpdate?.({
           provider: "vercel",
@@ -559,7 +574,8 @@ export async function deployAll(input: DeployAllOptions, onEvent: OnEvent, repor
 
   // Step 3: let the website call the backend.
   const frontendUrl = services.find((service) => service.role === "frontend")?.url;
-  if (backend?.serviceId && frontendUrl) {
+  // An updated website keeps its address, so the backend already knows it.
+  if (backend?.serviceId && frontendUrl && frontendUrl !== options.target?.render?.frontendUrl) {
     const failure = await allowFrontend(backend.serviceId, frontendUrl, backend.url, options, onEvent);
     if (failure) {
       reporter.onComponentUpdate?.({

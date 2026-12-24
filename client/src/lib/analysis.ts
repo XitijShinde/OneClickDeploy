@@ -16,7 +16,7 @@ export function savedProjectId(): string | null {
   }
 }
 
-function setSavedProjectId(id: string | null) {
+export function setSavedProjectId(id: string | null) {
   try {
     if (id) window.sessionStorage.setItem(PENDING_PROJECT_KEY, id);
     else window.sessionStorage.removeItem(PENDING_PROJECT_KEY);

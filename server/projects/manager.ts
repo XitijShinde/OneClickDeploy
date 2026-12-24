@@ -175,7 +175,7 @@ function isAmbiguousProviderError(err: unknown): boolean {
   return err.status >= 500 || err.code === "timeout";
 }
 
-function assertAccountMatchesProject(
+export function assertAccountMatchesProject(
   auth: VercelAuth,
   project: ProjectRecord,
   sourceDeployment?: ComponentDeploymentRecord,

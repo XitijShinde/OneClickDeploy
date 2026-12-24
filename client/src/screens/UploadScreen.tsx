@@ -6,6 +6,8 @@ type Props = {
   error: string | null;
   onFile: (file: File) => void;
   hideHeader?: boolean;
+  updating?: string; // The project picked in the dashboard to get this new version.
+  onStopUpdating?: () => void;
 };
 
 const STEPS = [
@@ -15,7 +17,7 @@ const STEPS = [
   ["Understand", "every log, in plain words"],
 ];
 
-export function UploadScreen({ error, onFile, hideHeader = false }: Props) {
+export function UploadScreen({ error, onFile, hideHeader = false, updating, onStopUpdating }: Props) {
   const [sampleError, setSampleError] = useState<string | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
 
@@ -55,6 +57,14 @@ export function UploadScreen({ error, onFile, hideHeader = false }: Props) {
             words.
           </p>
 
+          {updating && (
+            <p role="status" className="mt-6 flex flex-wrap items-center gap-3 text-sm">
+              <span>
+                Choose the new zip for <span className="font-medium text-accent">{updating}</span>. Its link stays the same.
+              </span>
+              <Button onClick={onStopUpdating} className="h-8 px-3">Cancel</Button>
+            </p>
+          )}
           <DropZone onFile={onFile} />
           {(error || sampleError) && (
             <p role="alert" className="mt-3">

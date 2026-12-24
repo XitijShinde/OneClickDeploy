@@ -17,6 +17,7 @@ export type VercelDeployOptions = VercelAuth & {
   fetchImpl?: FetchLike;
   pollMs?: number;
   timeoutMs?: number;
+  existingProject?: { id: string; name: string }; // Update this one, so its URL stays the same.
   // Optional callback fired immediately after Vercel creates the deployment.
   onDeploymentCreated?: (deploymentId: string, projectName: string, projectId?: string | null) => void;
 };
@@ -75,9 +76,10 @@ export async function deployToVercel(
   const files = readProjectFiles(input.projectDir, service.rootDirectory);
   if (files.length === 0) throw new Error("We found no files to upload for the frontend.");
 
-  const name = vercelProjectName(input.projectName);
+  const name = options.existingProject?.name ?? vercelProjectName(input.projectName);
   const created = await createDeployment(options.token, {
     name,
+    projectId: options.existingProject?.id,
     files,
     env: input.env,
     teamId: options.teamId,

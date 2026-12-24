@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { DeployEvent, Diagnosis, LogLine } from "../../../shared/plan";
-import { ProjectActionModal, type ProjectModalKind } from "../components/ProjectActionsMenu";
+import { ProjectActionModal, useUploadNewVersion, type ProjectModalKind } from "../components/ProjectActionsMenu";
 import {
   ProviderBadge,
   StatusBadge,
@@ -41,6 +41,11 @@ type NoticeState = {
   linkTo?: string;
   linkLabel?: string;
 };
+
+function UploadNewVersionButton({ id, name }: { id: string; name: string }) {
+  const upload = useUploadNewVersion({ id, name });
+  return <Button look="primary" onClick={upload}>Upload new version</Button>;
+}
 
 export function ProjectDetailsPage() {
   const { projectId = "" } = useParams<{ projectId: string }>();
@@ -424,9 +429,10 @@ export function ProjectDetailsPage() {
         {/* Action controls */}
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
           <div className="flex flex-wrap items-center gap-2">
+            {!isArchived && !isDeletedOnProvider && <UploadNewVersionButton id={project.id} name={project.name} />}
             {hasVercel && !isArchived && !isDeletedOnProvider && (
-              <Button look="primary" onClick={() => setModal("redeploy")}>
-                Redeploy
+              <Button onClick={() => setModal("redeploy")}>
+                Rebuild same code
               </Button>
             )}
             {hasVercel && (

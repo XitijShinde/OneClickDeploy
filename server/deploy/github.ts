@@ -41,6 +41,8 @@ export type GitHubOptions = {
   // Files we generated rather than read from the project, such as a Dockerfile.
   // They are added last, so they win over a file of the same name.
   extraFiles?: { path: string; content: string }[];
+  // Updating a project pushes to the repository it already has.
+  existingRepo?: { name: string; branch: string };
 };
 
 export type PushFile = { path: string; size: number };
@@ -53,7 +55,7 @@ export type PushResult = {
   fileCount: number;
 };
 
-type Settings = Required<Omit<GitHubOptions, "repoPrefix" | "extraFiles">> & {
+type Settings = Required<Omit<GitHubOptions, "repoPrefix" | "extraFiles" | "existingRepo">> & {
   prefix: string;
   extraFiles: { path: string; content: string }[];
 };
@@ -219,6 +221,13 @@ async function createRepo(s: Settings, projectName: string, login: string): Prom
   throw new Error("Couldn't find a free repository name on GitHub after three tries. Try again.");
 }
 
+async function findRepo(s: Settings, name: string): Promise<NewRepo> {
+  const result = await request(s, `/repos/${encodeURIComponent(s.owner)}/${encodeURIComponent(name)}`);
+  if (result.status === 404) throw new Error("The stored copy of this backend is gone, so it can't be updated. Deploy it as a new project instead.");
+  if (!result.ok) fail(result, "opening the project's repository");
+  return result.body as NewRepo;
+}
+
 // The commit auto_init made, plus the tree it points at. The new commit hangs
 // off this one, so the repository keeps a sensible history.
 async function headCommit(s: Settings, fullName: string, branch: string): Promise<{ commitSha: string; treeSha: string }> {
@@ -250,8 +259,9 @@ async function createBlob(s: Settings, fullName: string, content: Buffer): Promi
 }
 
 /**
- * Creates a private repository on the bot account and uploads one folder of the
- * uploaded project into it. Returns the repository Render should deploy from.
+ * Creates a private repository on the bot account (or reuses the project's own)
+ * and uploads one folder of the uploaded project into it. Returns the
+ * repository Render should deploy from.
  */
 export async function pushProjectToGitHub(
   projectDir: string,
@@ -286,8 +296,9 @@ export async function pushProjectToGitHub(
   }
 
   const login = await authenticatedLogin(s);
-  const repo = await createRepo(s, projectName, login);
-  const branch = repo.default_branch || "main";
+  const existing = options.existingRepo;
+  const repo = existing ? await findRepo(s, existing.name) : await createRepo(s, projectName, login);
+  const branch = existing?.branch || repo.default_branch || "main";
   const head = await headCommit(s, repo.full_name, branch);
 
   const tree: { path: string; mode: "100644"; type: "blob"; sha: string }[] = [];
@@ -301,10 +312,10 @@ export async function pushProjectToGitHub(
   for (const extra of s.extraFiles) {
     if (!isSafeRelativePath(extra.path)) throw new Error(`We won't push "${extra.path}".`);
     const sha = await createBlob(s, repo.full_name, Buffer.from(extra.content, "utf8"));
-    const existing = tree.findIndex((entry) => entry.path === extra.path);
+    const index = tree.findIndex((entry) => entry.path === extra.path);
     const entry = { path: extra.path, mode: "100644" as const, type: "blob" as const, sha };
-    if (existing === -1) tree.push(entry);
-    else tree[existing] = entry;
+    if (index === -1) tree.push(entry);
+    else tree[index] = entry;
   }
 
   const written = new Set(tree.map((entry) => entry.path));
@@ -315,7 +326,9 @@ export async function pushProjectToGitHub(
 
   const newTree = await request(s, `/repos/${repo.full_name}/git/trees`, {
     method: "POST",
-    body: { base_tree: head.treeSha, tree },
+    // Without a base, the new list replaces the old one, so a file removed from
+    // the new zip is removed from the repository too.
+    body: existing ? { tree } : { base_tree: head.treeSha, tree },
   });
   if (!newTree.ok) fail(newTree, "building the file list");
 

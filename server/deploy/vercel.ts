@@ -18,6 +18,7 @@ export type VercelProjectSettings = {
 
 export type CreateDeploymentInput = {
   name: string;
+  projectId?: string; // Set when updating, so the site keeps its URL.
   files: ProjectFile[];
   projectSettings: VercelProjectSettings;
   env?: Record<string, string>;
@@ -271,11 +272,12 @@ async function ensureProjectWithEnv(
   framework: string | null | undefined,
   teamId?: string,
   fetchImpl: FetchLike = defaultFetch,
+  exists = false,
 ): Promise<void> {
   const entries = Object.entries(env).filter(([, value]) => value !== "");
   if (entries.length === 0) return;
 
-  const createProjectRes = await fetchImpl(buildUrl("/v10/projects", teamId), {
+  const createProjectRes = exists ? null : await fetchImpl(buildUrl("/v10/projects", teamId), {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -288,7 +290,7 @@ async function ensureProjectWithEnv(
   });
 
   // 409 means the project already exists, which is safe to ignore.
-  if (!createProjectRes.ok && createProjectRes.status !== 409) {
+  if (createProjectRes && !createProjectRes.ok && createProjectRes.status !== 409) {
     throw await parseVercelError(createProjectRes, "Could not create Vercel project for environment variables.");
   }
 
@@ -331,6 +333,7 @@ export async function createDeployment(
       input.projectSettings.framework,
       input.teamId,
       input.fetchImpl,
+      Boolean(input.projectId),
     );
   }
 
@@ -348,6 +351,7 @@ export async function createDeployment(
     },
     body: JSON.stringify({
       name: input.name,
+      ...(input.projectId ? { project: input.projectId } : {}),
       target: "production",
       files: filesPayload,
       projectSettings: {
@@ -517,6 +521,22 @@ export async function getProject(
     name: data.name,
     accountId: typeof data.accountId === "string" ? data.accountId : null,
   };
+}
+
+/** The names (never the values) of the settings a Vercel project already has. */
+export async function listEnvNames(
+  token: string,
+  projectId: string,
+  teamId?: string,
+  fetchImpl: FetchLike = defaultFetch,
+): Promise<string[]> {
+  const res = await fetchWithTimeout(fetchImpl, buildUrl(`/v10/projects/${encodeURIComponent(projectId)}/env`, teamId), {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw await parseVercelError(res, "Could not read the Vercel project's settings.");
+  const data = (await res.json()) as { envs?: { key?: string }[] };
+  return (data.envs ?? []).map((item) => String(item.key ?? "")).filter(Boolean);
 }
 
 /**

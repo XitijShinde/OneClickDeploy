@@ -301,7 +301,7 @@ export function useDeployment(
   );
 
   const start = useCallback(
-    async (env: Record<string, string> = {}) => {
+    async (env: Record<string, string> = {}, updateProjectId?: string) => {
       if (!projectId) return;
       const token = await getAccessToken();
       if (!token) {
@@ -319,7 +319,7 @@ export function useDeployment(
             Authorization: `Bearer ${token}`,
           },
           credentials: "same-origin",
-          body: JSON.stringify({ env }),
+          body: JSON.stringify({ env, updateProjectId }),
         });
         const data = (await response.json()) as {
           deploymentId?: string;

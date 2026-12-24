@@ -11,6 +11,7 @@ import {
   getPendingDeployProject,
   savePendingDeployProject,
 } from "./lib/pendingDeploy";
+import { saveUpdateTarget, usePreviousProject } from "./lib/previousProject";
 import { screenOf } from "./lib/screen";
 import { useVercel } from "./lib/vercel";
 import { AuthCallbackPage } from "./pages/AuthCallbackPage";
@@ -51,6 +52,7 @@ function DeployWorkspace() {
   } = useDeployment(projectId, getAccessToken);
   const vercel = useVercel(getAccessToken, user?.id ?? null);
   const { connection } = vercel;
+  const earlier = usePreviousProject(projectId, user?.id ?? null, getAccessToken);
   const [resumedAfterLogin, setResumedAfterLogin] = useState(false);
   const claimingRef = useRef(false);
   const screen = screenOf(analysis, deployment);
@@ -137,7 +139,14 @@ function DeployWorkspace() {
     clearPendingDeployProject();
     resetDeploy();
     reset();
+    earlier.clear();
   };
+
+  // Once a deploy is running, a later upload must not update this project
+  // without being asked.
+  useEffect(() => {
+    if (deployment.phase === "running") saveUpdateTarget(null);
+  }, [deployment.phase]);
 
   const handleConnectVercel = () => {
     // The connection is saved to a user, so signing in has to come first.
@@ -158,7 +167,7 @@ function DeployWorkspace() {
       return;
     }
     setResumedAfterLogin(false);
-    void start(env);
+    void start(env, earlier.choice === "update" ? earlier.previous?.id : undefined);
   };
 
   // The browser's Back button: each screen you reach by clicking gets a
@@ -200,7 +209,7 @@ function DeployWorkspace() {
           className="flex min-h-0 flex-1 animate-screen flex-col"
         >
           {screen === "upload" && (
-            <UploadScreen error={vercel.error ?? analysis.error} onFile={run} hideHeader />
+            <UploadScreen error={vercel.error ?? analysis.error} onFile={run} hideHeader updating={earlier.target?.name} onStopUpdating={earlier.clear} />
           )}
           {screen === "analyzing" && (
             <AnalyzingScreen
@@ -221,6 +230,10 @@ function DeployWorkspace() {
               onDisconnectVercel={vercel.disconnect}
               onSaveVercelToken={vercel.savePastedToken}
               resumedAfterLogin={resumedAfterLogin}
+              previous={earlier.previous}
+              checkingPrevious={earlier.checking}
+              updateChoice={earlier.choice}
+              onChooseUpdate={earlier.setChoice}
               onDeploy={handleDeploy}
               onReset={startOver}
             />

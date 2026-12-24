@@ -12,6 +12,7 @@ export type RenderOptions = {
   ownerId?: string;
   region?: string;
   fallbackServiceId?: string;
+  existingServiceId?: string; // Update this service, so its URL stays the same.
   fetchImpl?: FetchLike;
   pollMs?: number;
   timeoutMs?: number;
@@ -213,7 +214,12 @@ export async function fetchRecentLogs(serviceId: string, options: RenderOptions 
     .slice(-limit);
 }
 
-async function latestDeploy(s: Settings, serviceId: string): Promise<{ id: string; status: string } | null> {
+async function latestDeploy(s: Settings, serviceId: string, deployId?: string): Promise<{ id: string; status: string } | null> {
+  if (deployId) {
+    const result = await request(s, `/services/${encodeURIComponent(serviceId)}/deploys/${encodeURIComponent(deployId)}`);
+    if (!result.ok) fail(result, "checking the deploy");
+    return { id: deployId, status: String(result.body?.status ?? "") };
+  }
   const result = await request(s, `/services/${encodeURIComponent(serviceId)}/deploys?limit=1`);
   if (!result.ok) fail(result, "checking the deploy");
   const first = Array.isArray(result.body) ? result.body[0]?.deploy : null;
@@ -237,6 +243,9 @@ async function watchDeploy(
   onStage: OnStage,
   alreadyReported: RenderStage | null = null,
   onDeployCreated?: (deployId: string) => void,
+  // Known when we started the deploy ourselves. Without it, the previous
+  // version's "live" could be mistaken for the new one's.
+  deployId?: string,
 ): Promise<{ status: "live" | "failed"; deployId?: string; failureStatus?: string }> {
   const deadline = Date.now() + s.timeoutMs;
   // The caller has usually announced "building" already, so don't repeat it.
@@ -244,7 +253,7 @@ async function watchDeploy(
   let seenDeployId: string | undefined;
 
   while (Date.now() < deadline) {
-    const deploy = await latestDeploy(s, serviceId);
+    const deploy = await latestDeploy(s, serviceId, deployId);
     const status = deploy?.status ?? "";
     if (deploy?.id && !seenDeployId) {
       seenDeployId = deploy.id;
@@ -307,31 +316,66 @@ async function replaceEnvVars(s: Settings, serviceId: string, envVars: Record<st
   if (!result.ok) fail(result, "setting the environment variables");
 }
 
-async function triggerDeploy(s: Settings, serviceId: string): Promise<void> {
+async function triggerDeploy(s: Settings, serviceId: string): Promise<string | undefined> {
   const result = await request(s, `/services/${encodeURIComponent(serviceId)}/deploys`, { method: "POST", body: { clearCache: "do_not_clear" } });
   if (!result.ok) fail(result, "starting the deploy");
+  return typeof result.body?.id === "string" && result.body.id ? result.body.id : undefined;
 }
 
-// Points the one shared demo service at a new repository. Used only when Render
-// refuses to create a service for us.
-async function useFallbackService(s: Settings, request_: DeployRequest, onStage: OnStage): Promise<string> {
+export type ExistingService = { repoName: string; repoOwner: string; branch: string; runtime: string; envVars: Record<string, string> };
+
+/** What a service is set to now, so an update can keep it. Null when it was deleted. */
+export async function readService(serviceId: string, options: RenderOptions = {}): Promise<ExistingService | null> {
+  const s = settings(options);
+  const route = `/services/${encodeURIComponent(serviceId)}`;
+  const result = await request(s, route);
+  if (result.status === 404) return null;
+  if (!result.ok) fail(result, "reading the backend's settings");
+  const service = result.body?.service ?? result.body;
+  const [repoOwner = "", repoName = ""] = new URL(String(service?.repo || "https://github.com")).pathname.slice(1).replace(/\.git$/, "").split("/");
+
+  // Any failure here must stop the update: saving a partial list would delete
+  // the settings we didn't see.
+  const envVars: Record<string, string> = {};
+  for (let cursor = ""; ; ) {
+    const page = await request(s, `${route}/env-vars?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+    if (!page.ok || !Array.isArray(page.body)) fail(page, "reading the backend's settings");
+    for (const row of page.body) envVars[String(row.envVar.key)] = String(row.envVar.value ?? "");
+    cursor = page.body.length === 100 ? String(page.body.at(-1).cursor ?? "") : "";
+    if (!cursor) break;
+  }
+
+  return {
+    repoOwner,
+    repoName,
+    branch: String(service?.branch ?? "main"),
+    runtime: String(service?.serviceDetails?.runtime ?? service?.serviceDetails?.env ?? ""),
+    envVars,
+  };
+}
+
+// Points a service that already exists at the new code and settings: either the
+// project's own service, or the shared demo one when Render refuses a new one.
+async function reuseService(s: Settings, serviceId: string, request_: DeployRequest, onStage: OnStage, detail: string): Promise<string | undefined> {
   const body = serviceBody(s, request_);
-  const result = await request(s, `/services/${encodeURIComponent(s.fallbackServiceId)}`, {
+  const result = await request(s, `/services/${encodeURIComponent(serviceId)}`, {
     method: "PATCH",
     body: {
       repo: body.repo,
       branch: body.branch,
       rootDir: body.rootDir,
       autoDeploy: "no",
-      serviceDetails: { envSpecificDetails: body.serviceDetails.envSpecificDetails },
+      serviceDetails: {
+        envSpecificDetails: body.serviceDetails.envSpecificDetails,
+        ...(body.serviceDetails.healthCheckPath ? { healthCheckPath: body.serviceDetails.healthCheckPath } : {}),
+      },
     },
   });
-  if (!result.ok) fail(result, "reusing the shared demo service");
+  if (!result.ok) fail(result, "updating the backend service");
 
-  await replaceEnvVars(s, s.fallbackServiceId, request_.envVars);
-  onStage("building", "Reusing the shared demo service, because Render wouldn't create a new one.");
-  await triggerDeploy(s, s.fallbackServiceId);
-  return s.fallbackServiceId;
+  await replaceEnvVars(s, serviceId, request_.envVars);
+  onStage("building", detail);
+  return triggerDeploy(s, serviceId);
 }
 
 /**
@@ -353,7 +397,7 @@ async function createService(s: Settings, body: ReturnType<typeof serviceBody>):
   }
 }
 
-/** Creates a Render web service from a Git repository and waits for it to go live. */
+/** Creates (or updates) a Render web service from a Git repository and waits for it to go live. */
 export async function deployToRender(
   deployRequest: DeployRequest,
   onStage: OnStage = () => {},
@@ -365,15 +409,21 @@ export async function deployToRender(
   let serviceId: string;
   let sharedService = false;
   let note: string | undefined;
+  let deployId: string | undefined;
 
-  const created = await createService(s, body);
+  const existingId = options.existingServiceId;
+  const created = existingId ? null : await createService(s, body);
 
-  if (created.ok) {
+  if (!created) {
+    serviceId = existingId!;
+    deployId = await reuseService(s, serviceId, deployRequest, onStage, "Render is installing and building the new code.");
+  } else if (created.ok) {
     serviceId = String(created.body?.service?.id ?? "");
     if (!serviceId) throw new Error("Render created the service but didn't tell us its id.");
     onStage("building", "Render is installing and building the code.");
   } else if (freePlanRefused(created) && s.fallbackServiceId) {
-    serviceId = await useFallbackService(s, deployRequest, onStage);
+    serviceId = s.fallbackServiceId;
+    deployId = await reuseService(s, serviceId, deployRequest, onStage, "Reusing the shared demo service, because Render wouldn't create a new one.");
     sharedService = true;
     note = "Using shared demo service";
   } else if (freePlanRefused(created)) {
@@ -383,7 +433,7 @@ export async function deployToRender(
   }
 
   options.onServiceCreated?.(serviceId);
-  const watched = await watchDeploy(s, serviceId, onStage, "building", options.onDeployCreated);
+  const watched = await watchDeploy(s, serviceId, onStage, "building", options.onDeployCreated, deployId);
 
   if (watched.status === "failed") {
     const logs = await fetchRecentLogs(serviceId, options);
@@ -417,9 +467,9 @@ export async function updateEnvAndRedeploy(
 
   await replaceEnvVars(s, serviceId, envVars);
   onStage("building", "Updating the backend with the new settings.");
-  await triggerDeploy(s, serviceId);
+  const deployId = await triggerDeploy(s, serviceId);
 
-  const watched = await watchDeploy(s, serviceId, onStage, "building");
+  const watched = await watchDeploy(s, serviceId, onStage, "building", undefined, deployId);
   const url = await serviceUrl(s, serviceId);
 
   if (watched.status === "failed") {

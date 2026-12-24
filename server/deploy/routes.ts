@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import express, { Router, type Request } from "express";
+import express, { Router, type Request, type Response } from "express";
 import type { DeployEvent, Deployment, Plan } from "../../shared/plan.js";
 import { createRequireAuth, type AuthMiddlewareOptions } from "../auth/middleware.js";
 import { analyzeProject } from "../analyzer/analyze.js";
@@ -23,6 +23,8 @@ import { readIntegrationConfigFromEnv, type IntegrationConfig } from "./integrat
 import { createDeployRateLimiter, type RateLimitOptions } from "./rateLimit.js";
 import { createDeploymentStore, type DeploymentStore } from "./records.js";
 import type { TokenStore } from "./tokenStore.js";
+import { ProjectManagerError } from "../projects/manager.js";
+import { findPreviousProject, resolveUpdate, saveFingerprint, type ProjectUpdate } from "./update.js";
 import { checkUrlReachable, type ReachabilityResult } from "./vercel.js";
 import { resolveVercelAuthForUser, type VercelAuth } from "./vercelAuth.js";
 
@@ -139,22 +141,53 @@ export function createDeployRouter(
   const dashboardRepo = options.dashboardRepo ?? createSupabaseDashboardRepository();
   const hostingRepo = options.hostingRepo ?? createSupabaseHostingAccountsRepository();
 
-  router.post("/projects/:id/deploy", requireAuth, express.json({ limit: "64kb" }), limiter, async (req, res) => {
+  /** The upload's details, or null after answering why this user can't use it. */
+  const openUpload = (req: Request, res: Response): { id: string; metaPath: string; meta: ProjectMeta } | null => {
     const id = String(req.params.id);
     const metaPath = path.join(projectsDir, id, "meta.json");
     if (!UUID.test(id) || !fs.existsSync(metaPath)) {
       res.status(404).json({ error: "Project not found." });
-      return;
+      return null;
     }
 
     const userId = req.authUser!.id;
     const meta: ProjectMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     if (meta.ownerUserId && meta.ownerUserId !== userId) {
       res.status(403).json({ error: "You do not have permission to deploy this project." });
-      return;
+      return null;
     }
     if (!meta.ownerUserId && req.session && !req.session.uploadedProjectIds?.includes(id)) {
       res.status(403).json({ error: "We couldn't verify that you uploaded this project. Please upload the zip again." });
+      return null;
+    }
+    return { id, metaPath, meta };
+  };
+
+  // Has this user deployed an earlier version of this upload? The website then
+  // asks whether to update it; nothing is ever updated without that answer.
+  router.get("/projects/:id/previous", requireAuth, async (req, res) => {
+    const upload = openUpload(req, res);
+    if (!upload) return;
+    try {
+      const projectDir = path.join(projectsDir, upload.id, "src");
+      const previous = dashboardRepo.isConfigured()
+        ? await findPreviousProject(dashboardRepo, dataDir, req.authUser!.id, { name: upload.meta.name, projectDir })
+        : null;
+      res.json({ previous });
+    } catch {
+      console.error("Looking for an earlier version of an upload failed.");
+      res.json({ previous: null });
+    }
+  });
+
+  router.post("/projects/:id/deploy", requireAuth, express.json({ limit: "64kb" }), limiter, async (req, res) => {
+    const upload = openUpload(req, res);
+    if (!upload) return;
+    const { id, metaPath, meta } = upload;
+    const userId = req.authUser!.id;
+    const updateProjectId: unknown = req.body?.updateProjectId;
+    if (updateProjectId !== undefined && (typeof updateProjectId !== "string" || !UUID.test(updateProjectId))) {
+      res.status(400).json({ error: "That isn't a project we can update." });
       return;
     }
 
@@ -182,9 +215,12 @@ export function createDeployRouter(
       res.status(400).json({ error: "Those settings aren't ones this project asked for." });
       return;
     }
+    // An update may leave settings blank: the saved ones are checked below.
     const missing = missingRequiredEnv(plan, envVars);
-    if (missing.length > 0) {
-      res.status(400).json({ error: `Type a value for ${missing.slice(0, 5).join(", ")} first. The app can't start without ${missing.length === 1 ? "it" : "them"}.` });
+    const askFor = (names: string[]) =>
+      res.status(400).json({ error: `Type a value for ${names.slice(0, 5).join(", ")} first. The app can't start without ${names.length === 1 ? "it" : "them"}.` });
+    if (missing.length > 0 && !updateProjectId) {
+      askFor(missing);
       return;
     }
 
@@ -213,12 +249,36 @@ export function createDeployRouter(
       }
     }
 
+    let update: ProjectUpdate | null = null;
+    if (updateProjectId) {
+      try {
+        update = await resolveUpdate(dashboardRepo, userId, updateProjectId, plan, vercel);
+      } catch (error) {
+        const known = error instanceof ProjectManagerError;
+        if (!known) console.error("Preparing a project update failed.");
+        res.status(known ? error.status : 502).json({
+          error: sanitizeSensitiveText(error instanceof Error ? error.message : "We couldn't prepare the update. Try again.", [], 400),
+        });
+        return;
+      }
+      const stillMissing = missing.filter((name) => !update!.savedNames.has(name));
+      if (stillMissing.length > 0) {
+        askFor(stillMissing);
+        return;
+      }
+      if (!(await dashboardRepo.tryAcquireOperationLock?.(userId, update.project.id, "redeploy").catch(() => false))) {
+        res.status(409).json({ error: "This project is already being updated. Wait for that to finish, then try again." });
+        return;
+      }
+    }
+    const projectName = update?.project.name ?? meta.name;
+
     if (!meta.ownerUserId) {
       meta.ownerUserId = userId;
       fs.writeFileSync(metaPath, JSON.stringify(meta));
     }
 
-    const record = store.create(id, meta.name, userId);
+    const record = store.create(id, projectName, userId);
 
     // Build initial dashboard component rows (Vercel and/or Render) for this deploy.
     const components: CreateDeploymentComponentInput[] = [
@@ -236,13 +296,18 @@ export function createDeployRouter(
       try {
         const project = await dashboardRepo.upsertProject({
           userId,
-          appProjectId: id,
-          name: meta.name,
+          appProjectId: update?.project.appProjectId ?? id,
+          name: projectName,
           framework: inferFramework(plan),
           projectType: inferProjectType(plan.services),
         });
         await dashboardRepo.createDeploymentRows(userId, project.id, record.id, components);
         initialHistorySaved = true;
+        try {
+          saveFingerprint(dataDir, project.id, projectDir);
+        } catch {
+          console.error("Saving the project's fingerprint failed, so only its name can match later.");
+        }
       } catch {
         console.error("Dashboard persistence failed while starting deployment.");
         initialWarning = DB_WRITE_FAILED_WARNING;
@@ -264,10 +329,12 @@ export function createDeployRouter(
     const cacheDir = path.join(dataDir, "cache");
     void runDeployment(
       record.id,
-      { projectDir, projectName: meta.name, plan, cacheDir, envVars, vercel },
+      { projectDir, projectName, plan, cacheDir, envVars: { ...update?.keptEnv, ...envVars }, vercel, target: update?.target },
       store,
       initialHistorySaved ? { userId, repo: dashboardRepo, components, hostingRepo } : undefined,
-    );
+    ).finally(() => {
+      if (update) void dashboardRepo.releaseOperationLock?.(userId, update.project.id, "redeploy").catch(() => {});
+    });
   });
 
   // The signed-in user's own deployments, newest first, without the logs.
@@ -426,7 +493,7 @@ const VERCEL_CREDENTIAL_FAILURE =
 /** Runs one deployment, writing everything it learns into the record and Supabase. */
 export async function runDeployment(
   deploymentId: string,
-  options: Pick<DeployAllOptions, "projectDir" | "projectName" | "plan" | "cacheDir" | "envVars" | "vercel">,
+  options: Pick<DeployAllOptions, "projectDir" | "projectName" | "plan" | "cacheDir" | "envVars" | "vercel" | "target">,
   store: DeploymentStore,
   persistence?: PersistenceContext,
 ): Promise<void> {

@@ -16,7 +16,8 @@ The whole project is ours to change, `server/deploy/` included.
 - `npm run analyze -- <folder or zip> [--ai]`: run the analyzer from the terminal
 - `npm run push-test -- <folder>`: one real push to the GitHub bot account
 - `npm run render-test -- <folder>`: one real deploy, printing every stage
-- `npm run cleanup-deploys`: delete repos and services older than 24 hours
+- `npm run cleanup-deploys`: delete repos and services older than 24 hours.
+  Signed-in users' projects are kept unless you add `-- --include-users`
 
 ## Key files
 
@@ -79,6 +80,11 @@ The whole project is ours to change, `server/deploy/` included.
 - `client/src/lib/vercel.ts`, `components/VercelStatus.tsx`: Vercel connection pill
 - `server/deploy/records.ts`: one JSON record per deployment, for cleanup
 - `server/deploy/routes.ts`: `POST /projects/:id/deploy` and the SSE stream
+- `server/deploy/update.ts`: recognises a changed zip and finds where the old
+  version runs, so it can be updated at the same URL
+- `client/src/lib/previousProject.ts`, `components/PreviousProjectBanner.tsx`:
+  "update existing or deploy as new"
+- `server/db/memoryRepo.ts`: in-memory dashboard database for tests
 - `server/deploy/*.test.ts`: all deploy tests, against injected fake `fetch`
 - `server/push-test-cli.ts`: `npm run push-test` does one real push
 - `server/render-test-cli.ts`: `npm run render-test` does one real deploy
@@ -283,7 +289,21 @@ Done:
   - A pasted token is checked with Vercel, then saved to the user's account
   - The Dashboard page replaces the "Recent deploys" popover
   - Not yet tried with a real Supabase project on this branch
-- 348 passing tests, 2 skipped on Windows (symlinks)
+- **Updating a deployed project at the same URL** (branch
+  `feature/update-existing-project`):
+  - After an upload, `GET /projects/:id/previous` compares the code with the
+    user's own projects. At least half the files unchanged means the same
+    project; the zip's name is the backup. The page then asks: update or new
+  - The dashboard has "Upload new version". The old Redeploy is now called
+    "Rebuild same code"
+  - An update reuses the Vercel project, GitHub repo and Render service. Blank
+    settings keep their saved values, and files missing from the new zip are
+    removed from the repo
+  - Refused with a reason if the site or backend was deleted, another Vercel
+    account is connected, or the backend's language changed
+  - Tested with fake hosts only. A real update, and whether the old site stays
+    online when a new build fails, are still to be tried
+- 358 passing tests, 2 skipped on Windows (symlinks)
 
 Not done:
 - "Connect Vercel" sign-in has only been tested with mocks: it needs a Vercel
@@ -299,7 +319,7 @@ Not done:
   CPU-only rewrite of requirements.txt and no paid-plan option
 - Docker projects the user wrote, background workers, cron jobs and websockets
   beyond one web service are not deployed
-- Redeploy, delete and status refresh don't cover Render yet. Signed-in users
+- "Rebuild same code", delete and status refresh don't cover Render yet. Signed-in users
   still share our GitHub and Render quota, limited only by the rate limit
 
 ## Next tasks, in order
@@ -385,6 +405,11 @@ Not done:
 - Deploys use only the signed-in user's own Vercel account. The shared server
   token (`ALLOW_DEV_VERCEL_TOKEN`) is gone; `VERCEL_TOKEN` is only for cleanup.
 - Deployments belong to `userId`. `ownerKey` stays in the schema for old records.
+- Fingerprints (`server/data/fingerprints/`) hold file hashes only, never code.
+  If they are lost, projects are matched by name. We always ask, never update
+  by ourselves.
+- An update stops if Render's saved settings can't be read, because Render
+  replaces the whole list and the missing ones would be lost.
 - Cleanup only deletes Vercel projects made with the server token, so a
   visitor's own sites are never touched.
 - The client lists the 19 readiness check names in `client/src/lib/checks.ts`
