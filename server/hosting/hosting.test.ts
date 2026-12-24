@@ -196,6 +196,7 @@ async function startApp(
   hostingRepo: HostingAccountsRepository,
   dataDir: string,
   fetchImpl?: typeof fetch,
+  config: IntegrationConfig = testConfig,
 ) {
   const tokenStore = new EncryptedTokenStore(encKey);
   const store = createDeploymentStore(dataDir);
@@ -215,7 +216,7 @@ async function startApp(
       hostingRepo,
       tokenStore,
       auth: { verifyToken },
-      getIntegrationConfig: () => testConfig,
+      getIntegrationConfig: () => config,
       fetchImpl,
     }),
   );
@@ -225,7 +226,7 @@ async function startApp(
       tokenStore,
       hostingRepo,
       nonceStore: createMemoryOAuthNonceStore(),
-      getConfig: () => testConfig,
+      getConfig: () => config,
       verifyToken,
     }),
   );
@@ -235,7 +236,7 @@ async function startApp(
       tokenStore,
       hostingRepo,
       auth: { verifyToken },
-      getIntegrationConfig: () => testConfig,
+      getIntegrationConfig: () => config,
     }),
   );
 
@@ -399,6 +400,53 @@ describe("OAuth ownership, replay protection, persistence across logout/restart,
       testConfig,
     );
     expect(bobAuth.auth).toBeNull();
+  });
+
+  it("saves a pasted token to the signed-in user's account, so deploys use it", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocd-paste-"));
+    tempDirs.push(dataDir);
+    const hostingRepo = createMemoryHostingRepo();
+    const { base } = await startApp(hostingRepo, dataDir, undefined, { ...testConfig, allowPastedToken: true });
+    const paste = (token: string) =>
+      originalFetch(`${base}/api/integrations/vercel/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer alice" },
+        body: JSON.stringify({ token }),
+      });
+
+    // Vercel refuses the token: nothing is saved.
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 403 })) as unknown as typeof fetch;
+    expect((await paste("vcp_wrong_token_1234")).status).toBe(400);
+    expect(hostingRepo.rows).toHaveLength(0);
+
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ user: { id: "v_alice", name: "Alice Vercel" } }), { status: 200 }),
+    ) as unknown as typeof fetch;
+    expect((await paste("vcp_pasted_token_1234")).status).toBe(200);
+    expect(JSON.stringify(hostingRepo.rows)).not.toContain("vcp_pasted_token_1234");
+
+    const authFor = (userId: string) =>
+      resolveVercelAuthForUser({} as express.Request, userId, new EncryptedTokenStore(encKey), hostingRepo, testConfig);
+    expect((await authFor(ALICE.id)).auth).toMatchObject({ token: "vcp_pasted_token_1234", ownedByServer: false });
+    expect((await authFor(BOB.id)).auth).toBeNull();
+
+    // Logging out of Vercel stops deploys from using it.
+    const logout = await originalFetch(`${base}/api/integrations/vercel/disconnect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer alice" },
+      body: JSON.stringify({ revokeAtProvider: false }),
+    });
+    expect(logout.status).toBe(200);
+    expect((await authFor(ALICE.id)).auth).toBeNull();
+  });
+
+  it("never tells a signed-out visitor that the server's own Vercel account is ready", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocd-anon-"));
+    tempDirs.push(dataDir);
+    vi.stubEnv("ALLOW_DEV_VERCEL_TOKEN", "true");
+    vi.stubEnv("VERCEL_TOKEN", "vcp_shared_server_token_9999");
+    const { base } = await startApp(createMemoryHostingRepo(), dataDir);
+    expect(await (await originalFetch(`${base}/api/me`)).json()).toMatchObject({ connected: false });
   });
 
   it("distinguishes local disconnect from provider-side revocation", async () => {

@@ -1501,7 +1501,8 @@ describe("Phase 3 final security & reliability hardening (H1, M1, M2, M3, L1, L2
     expect(store.get(result.deploymentId)?.diagnoses?.[0]?.codeFix).toBeUndefined();
   });
 
-  it("H1: blocks symlink escapes when diagnosing uploaded projects with source snippets", async () => {
+  // Windows only lets an administrator create a file symlink.
+  it.skipIf(process.platform === "win32")("H1: blocks symlink escapes when diagnosing uploaded projects with source snippets", async () => {
     const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocd-outside-"));
     const projDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocd-proj-"));
     tempDirs.push(outsideDir, projDir);

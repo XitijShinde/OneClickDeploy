@@ -6,7 +6,6 @@ import { useCallback, useEffect, useState } from "react";
 export type VercelConnection = {
   connected: boolean;
   accountName?: string;
-  serverToken?: boolean; // Using the server's own account, so nothing to disconnect.
   canConnect?: boolean; // False when the server has no Vercel integration set up.
   allowPastedToken?: boolean;
   status?: "connected" | "disconnected" | "expired" | "invalid";

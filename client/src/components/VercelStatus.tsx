@@ -1,9 +1,67 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { VercelConnection } from "../lib/vercel";
-import { Spinner } from "./ui";
+import { Icon, Spinner } from "./ui";
 
 const PILL =
   "inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line px-4 text-sm transition-colors hover:border-line-strong";
+
+// The connected account as a button. Its menu holds Log out.
+function AccountMenu({ label, note, onLogout }: { label: string; note: string; onLogout: () => void }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!box.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [open]);
+
+  return (
+    <div ref={box} className="relative">
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className={`${PILL} text-muted`}
+      >
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent" />
+        <span className="max-w-[200px] truncate">{label}</span>
+        <Icon name="chevron" size={13} className={`transition-transform ${open ? "-rotate-90" : "rotate-90"}`} />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          aria-label="Vercel account"
+          className="absolute top-[48px] right-0 z-30 w-[260px] rounded-card border border-line-strong bg-surface-1 p-3 text-left"
+        >
+          <p className="text-xs leading-relaxed text-muted">{note}</p>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onLogout();
+            }}
+            className="mt-3 w-full cursor-pointer rounded-full border border-line bg-surface-2 px-3 py-2 text-sm text-text transition-colors hover:border-line-strong"
+          >
+            Log out of Vercel
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 // Which Vercel account websites deploy to. The token itself stays on the server.
 export function VercelStatus({
@@ -39,28 +97,12 @@ export function VercelStatus({
   }
 
   if (connection.connected) {
-    if (connection.serverToken) {
-      return (
-        <span className={`${PILL} cursor-default text-muted hover:border-line`}>
-          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent" />
-          Vercel ready
-        </span>
-      );
-    }
     return (
-      <div className="inline-flex h-10 items-center gap-2 rounded-full border border-line pr-1.5 pl-4 text-sm">
-        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent" />
-        <span className="max-w-[180px] truncate">
-          Connected as {connection.accountName ?? "Vercel"}
-        </span>
-        <button
-          type="button"
-          onClick={onDisconnect}
-          className="cursor-pointer rounded-full border border-line bg-surface-2 px-3 py-1 text-xs text-muted transition-colors hover:border-line-strong hover:text-text"
-        >
-          Disconnect
-        </button>
-      </div>
+      <AccountMenu
+        label={`Connected as ${connection.accountName ?? "Vercel"}`}
+        note="Websites deploy to this Vercel account. Logging out here doesn't remove any site."
+        onLogout={onDisconnect}
+      />
     );
   }
 

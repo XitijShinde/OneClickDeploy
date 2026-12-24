@@ -271,7 +271,19 @@ Done:
     keys, with a "free on Neon / Atlas" hint. Prisma's `env("...")` names in
     `schema.prisma` are now collected
   - Fixtures: `db-sqlite-data` (made-up users only), `db-postgres-prisma`
-- 301 passing tests, 1 skipped on Windows (symlinks)
+- **Sign-in, dashboard and hosting accounts** (Rushikesh's three branches,
+  combined on `feature/full-integration`):
+  - Supabase sign-in with Google or a 6-digit email code. Upload and analysis
+    stay public; deploying needs a signed-in user (`server/auth/`)
+  - Dashboard with saved projects and history (`server/dashboard/`,
+    `server/db/`), and redeploy, rename, archive, delete and status refresh for
+    Vercel (`server/projects/`). SQL is in `supabase/migrations/`, run by hand
+  - Each user's Vercel connection is saved encrypted (`server/hosting/`). The
+    connected pill opens a menu with "Log out of Vercel"
+  - A pasted token is checked with Vercel, then saved to the user's account
+  - The Dashboard page replaces the "Recent deploys" popover
+  - Not yet tried with a real Supabase project on this branch
+- 348 passing tests, 2 skipped on Windows (symlinks)
 
 Not done:
 - "Connect Vercel" sign-in has only been tested with mocks: it needs a Vercel
@@ -287,13 +299,13 @@ Not done:
   CPU-only rewrite of requirements.txt and no paid-plan option
 - Docker projects the user wrote, background workers, cron jobs and websockets
   beyond one web service are not deployed
-- No login for the site itself. Deploys are rate limited and uploads removed
-  after an hour, but anyone who can reach the server can spend our GitHub and
-  Render quota, and our Vercel quota while `ALLOW_DEV_VERCEL_TOKEN=true`
+- Redeploy, delete and status refresh don't cover Render yet. Signed-in users
+  still share our GitHub and Render quota, limited only by the rate limit
 
 ## Next tasks, in order
 
-1. **Register the Vercel integration** and try "Connect Vercel" for real.
+1. **Set up Supabase** (see `PHASE_1_AUTH_SETUP.md` and `PHASE_3_SETUP.md`),
+   then try sign-in, "Connect Vercel" and a full-stack deploy for real.
 
 2. **Neon database creation**, so `DATABASE_URL` isn't set by hand.
 
@@ -370,8 +382,9 @@ Not done:
 - The client repeats the five step names instead of importing
   `FRIENDLY_STAGES`, because importing a value from `shared/plan.ts` pulls
   Zod into the browser bundle (about 90 KB).
-- Vercel auth order: pasted token, then the visitor's own connection, then the
-  server token (only with `ALLOW_DEV_VERCEL_TOKEN=true`).
+- Deploys use only the signed-in user's own Vercel account. The shared server
+  token (`ALLOW_DEV_VERCEL_TOKEN`) is gone; `VERCEL_TOKEN` is only for cleanup.
+- Deployments belong to `userId`. `ownerKey` stays in the schema for old records.
 - Cleanup only deletes Vercel projects made with the server token, so a
   visitor's own sites are never touched.
 - The client lists the 19 readiness check names in `client/src/lib/checks.ts`

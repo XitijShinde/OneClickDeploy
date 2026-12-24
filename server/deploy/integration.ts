@@ -5,7 +5,6 @@ import { verifySupabaseToken } from "../auth/supabase.js";
 import type { HostingAccountsRepository } from "../db/hostingAccounts.js";
 import { createSupabaseOAuthNonceStore, type OAuthNonceStore } from "../db/oauthNonces.js";
 import type { TokenStore } from "./tokenStore.js";
-import { serverVercelToken } from "./vercelAuth.js";
 
 const VERCEL_INTEGRATION_INSTALL_BASE = "https://vercel.com/integrations";
 const VERCEL_OAUTH_TOKEN_URL = "https://api.vercel.com/v2/oauth/access_token";
@@ -646,10 +645,8 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
         : undefined;
 
     if (!vercel && !pasted) {
-      const serverToken = !authUser && Boolean(serverVercelToken());
       res.json({
-        connected: serverToken,
-        ...(serverToken ? { accountName: "the server's Vercel account", serverToken } : {}),
+        connected: false,
         canConnect,
         allowPastedToken: config.allowPastedToken,
       });
@@ -765,6 +762,34 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
     const token = typeof raw === "string" ? raw.trim() : "";
     if (!token || token.length < 10 || token.length > 500 || /\s/.test(token)) {
       res.status(400).json({ error: "Enter a valid Vercel token." });
+      return;
+    }
+
+    // With a database, deploys read only the user's saved account, so the token
+    // is checked with Vercel and saved there (encrypted), like Connect Vercel.
+    if (hostingRepo?.isConfigured()) {
+      const { label, accountId } = await fetchAccountMeta(token, null);
+      if (!accountId) {
+        res.status(400).json({ error: "Vercel didn't accept that token. Check it and try again." });
+        return;
+      }
+      try {
+        await hostingRepo.upsertConnectedAccount({
+          userId: req.authUser!.id,
+          provider: "vercel",
+          providerAccountId: accountId,
+          accountName: label,
+          installationId: null,
+          teamId: null,
+          isTeam: false,
+          accessToken: token,
+          tokenExpiresAt: null,
+        });
+      } catch {
+        res.status(500).json({ error: "We couldn't save your Vercel token securely. Please try again." });
+        return;
+      }
+      res.json({ ok: true });
       return;
     }
 

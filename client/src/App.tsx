@@ -140,6 +140,12 @@ function DeployWorkspace() {
   };
 
   const handleConnectVercel = () => {
+    // The connection is saved to a user, so signing in has to come first.
+    if (!user) {
+      if (projectId) savePendingDeployProject(projectId);
+      navigate("/login?next=/");
+      return;
+    }
     void vercel.connect(() => {
       if (projectId) savePendingDeployProject(projectId);
     });
