@@ -287,7 +287,7 @@ describe("Vercel Integration routes", () => {
     const disabledUrl = await startIntegrationApp(new EncryptedTokenStore(key), { allowPastedToken: false });
     const forbiddenRes = await originalFetch(`${disabledUrl}/api/integrations/vercel/token`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer alice-token" },
       body: JSON.stringify({ token: "vcp_valid_pasted_token" }),
     });
     expect(forbiddenRes.status).toBe(403);
@@ -296,20 +296,20 @@ describe("Vercel Integration routes", () => {
     const enabledUrl = await startIntegrationApp(store, { allowPastedToken: true });
     const badRes = await originalFetch(`${enabledUrl}/api/integrations/vercel/token`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer alice-token" },
       body: JSON.stringify({ token: "short" }),
     });
     expect(badRes.status).toBe(400);
 
     const okRes = await originalFetch(`${enabledUrl}/api/integrations/vercel/token`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer alice-token" },
       body: JSON.stringify({ token: "vcp_valid_pasted_token_123" }),
     });
     expect(okRes.status).toBe(200);
 
     const sessionCookie = (okRes.headers.get("set-cookie") ?? "").split(";")[0];
-    const meRes = await originalFetch(`${enabledUrl}/api/me`, { headers: { Cookie: sessionCookie } });
+    const meRes = await originalFetch(`${enabledUrl}/api/me`, { headers: { Cookie: sessionCookie, Authorization: "Bearer alice-token" } });
     expect(await meRes.json()).toMatchObject({ connected: true, allowPastedToken: true });
   });
 

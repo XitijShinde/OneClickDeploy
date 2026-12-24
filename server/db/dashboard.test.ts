@@ -176,6 +176,10 @@ function createMemoryRepo(configured = true): DashboardRepository & {
       return {
         project,
         overallStatus: item.overallStatus,
+        effectiveStatus: item.effectiveStatus,
+        isDeleted: item.isDeleted,
+        isPartiallyDeleted: item.isPartiallyDeleted,
+        deletionOrigin: item.deletionOrigin,
         providers: item.providers,
         components: item.components,
         latestDeploymentAt: item.latestDeploymentAt,
@@ -308,7 +312,7 @@ describe("Status mapping, transitions, aggregation, and sanitization", () => {
     expect(cleaned).not.toContain("MY_ENV_SECRET_VAL");
     expect(safeHttpUrl("javascript:alert(1)")).toBeNull();
     expect(safeHttpUrl("https://user:pass@site.vercel.app/path")).toBe("https://site.vercel.app/path");
-    expect(sanitizeSensitiveText("Bearer secret_token_xyz")).toBe("Bearer [redacted]");
+    expect(sanitizeSensitiveText("Bearer secret_token_xyz")).toBe("Bearer [REDACTED]");
   });
 });
 
@@ -330,6 +334,8 @@ describe("Dashboard API routes, isolation, filtering, and duplicate prevention",
       liveDeployments: 0,
       inProgressDeployments: 0,
       failedDeployments: 0,
+      archivedProjects: 0,
+      deletedProjects: 0,
       providersUsed: [],
       recentDeployments: [],
     });
@@ -538,6 +544,6 @@ describe("Deployment persistence failures and log sanitization", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { logs: Array<{ text: string }> };
     expect(body.logs[0].text).not.toContain("supersecret_jwt_value");
-    expect(body.logs[0].text).toContain("[redacted]");
+    expect(body.logs[0].text).toContain("[REDACTED]");
   });
 });

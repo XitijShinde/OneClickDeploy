@@ -1,23 +1,48 @@
-import type { NormalizedStatus, Provider } from "../lib/dashboard";
+import type { DeletionOrigin, EffectiveStatus, HistoricalOutcome, Provider } from "../lib/dashboard";
 import { Chip, LiveDot, type ChipTone } from "./ui";
 
-const STATUS_META: Record<NormalizedStatus, { label: string; tone: ChipTone; dot?: "ok" | "warn" | "bad" }> = {
+const STATUS_META: Record<EffectiveStatus, { label: string; tone: ChipTone; dot?: "ok" | "warn" | "bad" }> = {
   queued: { label: "Queued", tone: "neutral" },
   building: { label: "Building", tone: "warn", dot: "warn" },
   deploying: { label: "Deploying", tone: "warn", dot: "warn" },
   live: { label: "Live", tone: "ok", dot: "ok" },
   failed: { label: "Failed", tone: "bad", dot: "bad" },
   cancelled: { label: "Cancelled", tone: "neutral" },
+  deleted: { label: "Deleted", tone: "bad" },
 };
 
-export function StatusBadge({ status }: { status: NormalizedStatus }) {
+export function StatusBadge({
+  status,
+  label,
+}: {
+  status: EffectiveStatus;
+  label?: string;
+}) {
   const meta = STATUS_META[status] ?? STATUS_META.queued;
   return (
     <Chip tone={meta.tone}>
       {meta.dot && <LiveDot tone={meta.dot} />}
-      <span>{meta.label}</span>
+      <span>{label ?? meta.label}</span>
     </Chip>
   );
+}
+
+export function deletionOriginLabel(origin: DeletionOrigin | null | undefined): string {
+  if (origin === "oneclick") return "Deleted via OneClick Deploy";
+  if (origin === "external") return "Deleted externally on Vercel";
+  return "Deleted on Vercel";
+}
+
+export function historicalOutcomeLabel(
+  outcome: HistoricalOutcome | null | undefined,
+  variant: "short" | "detail" = "short",
+): string | null {
+  if (outcome === "previously_live") {
+    return variant === "detail" ? "Deployment succeeded (previously live)" : "Previously live";
+  }
+  if (outcome === "previously_failed") return "Previously failed";
+  if (outcome === "previously_cancelled") return "Previously cancelled";
+  return null;
 }
 
 export function ProviderBadge({ provider }: { provider: Provider }) {

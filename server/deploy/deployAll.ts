@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { DeployEvent, DeploySummary, DeployedService, Diagnosis, FriendlyStage, LogLine, Plan, Service } from "../../shared/plan.js";
 import type { AiProvider } from "../analyzer/ai/index.js";
-import { mapRenderStatus, type ComponentType, type NormalizedStatus, type Provider } from "../db/status.js";
+import { mapRenderStatus, sanitizeSensitiveText, type ComponentType, type NormalizedStatus, type Provider } from "../db/status.js";
 import { pushProjectToGitHub, type GitHubOptions } from "./github.js";
 import { diagnoseFailure } from "./logs/diagnose.js";
 import { followRenderLogs, type LogFollower } from "./logs/render.js";
@@ -42,6 +42,10 @@ export type ComponentUpdate = {
   status?: NormalizedStatus;
   providerDeploymentId?: string | null;
   providerResourceId?: string | null;
+  vercelProjectId?: string | null;
+  teamId?: string | null;
+  hostingAccountId?: string | null;
+  providerAccountId?: string | null;
   liveUrl?: string | null;
   errorSummary?: string | null;
   completedAt?: string | null;
@@ -127,12 +131,24 @@ async function deployBackend(
 ): Promise<{ deployed: DeployedService; failure?: DeployAllResult["error"] }> {
   const startedAt = Date.now();
   const envVars = backendEnv(service, options.plan, options.envVars);
+  const backendSecrets = [
+    ...Object.values(options.envVars ?? {}),
+    options.render?.apiKey ?? process.env.RENDER_API_KEY ?? "",
+    options.github?.token ?? process.env.GITHUB_TOKEN ?? "",
+  ].filter(Boolean);
   const emit = (stage: DeployEvent["stage"], status: DeployEvent["status"], detail: string, url?: string) =>
-    onEvent({ role: "backend", platform: "render", stage, status, detail, ...(url ? { url } : {}) });
+    onEvent({
+      role: "backend",
+      platform: "render",
+      stage,
+      status,
+      detail: sanitizeSensitiveText(detail, backendSecrets, 300),
+      ...(url ? { url } : {}),
+    });
   const logs = createLogSession({
     service: "backend",
     platform: "render",
-    envValues: Object.values(options.envVars ?? {}),
+    envValues: backendSecrets,
     onLogs: reporter.onLogs,
     onStage: reporter.onStage,
   });
@@ -247,6 +263,7 @@ async function deployBackend(
       rootDirectory: service.rootDirectory,
       provider: options.provider,
       cacheDir: options.cacheDir,
+      extraSecrets: backendSecrets,
     });
     reporter.onDiagnosis?.(diagnosis);
     const terminalStatus =
@@ -292,12 +309,20 @@ async function deployFrontend(
   reporter: Reporter,
 ): Promise<{ deployed?: DeployedService; failure?: DeployAllResult["error"] }> {
   const startedAt = Date.now();
+  const frontendSecrets = [...Object.values(options.envVars ?? {}), vercel.token];
   const emit = (stage: DeployEvent["stage"], status: DeployEvent["status"], detail: string, url?: string) =>
-    onEvent({ role: "frontend", platform: "vercel", stage, status, detail: detail.slice(0, 300), ...(url ? { url } : {}) });
+    onEvent({
+      role: "frontend",
+      platform: "vercel",
+      stage,
+      status,
+      detail: sanitizeSensitiveText(detail, frontendSecrets, 300),
+      ...(url ? { url } : {}),
+    });
   const logs = createLogSession({
     service: "frontend",
     platform: "vercel",
-    envValues: [...Object.values(options.envVars ?? {}), vercel.token],
+    envValues: frontendSecrets,
     onLogs: reporter.onLogs,
     onStage: reporter.onStage,
   });
@@ -314,13 +339,17 @@ async function deployFrontend(
     { projectDir: options.projectDir, projectName: options.projectName, service, env },
     {
       ...vercel,
-      onDeploymentCreated: (deploymentId, projectName) => {
+      onDeploymentCreated: (deploymentId, projectName, projectId) => {
         reporter.onComponentUpdate?.({
           provider: "vercel",
           componentType: "frontend",
           status: "building",
           providerDeploymentId: deploymentId,
           providerResourceId: projectName,
+          ...(projectId ? { vercelProjectId: projectId } : {}),
+          ...(vercel.teamId ? { teamId: vercel.teamId } : {}),
+          ...(vercel.hostingAccountId ? { hostingAccountId: vercel.hostingAccountId } : {}),
+          ...(vercel.providerAccountId ? { providerAccountId: vercel.providerAccountId } : {}),
         });
       },
     },
@@ -351,6 +380,7 @@ async function deployFrontend(
       rootDirectory: service.rootDirectory,
       provider: options.provider,
       cacheDir: options.cacheDir,
+      extraSecrets: frontendSecrets,
     });
     reporter.onDiagnosis?.(diagnosis);
     emit("failed", "failed", "The website didn't build");
@@ -359,6 +389,10 @@ async function deployFrontend(
       componentType: "frontend",
       status: "failed",
       providerResourceId: result.projectName,
+      ...(result.projectId ? { vercelProjectId: result.projectId } : {}),
+      ...(vercel.teamId ? { teamId: vercel.teamId } : {}),
+      ...(vercel.hostingAccountId ? { hostingAccountId: vercel.hostingAccountId } : {}),
+      ...(vercel.providerAccountId ? { providerAccountId: vercel.providerAccountId } : {}),
       ...(result.deploymentId ? { providerDeploymentId: result.deploymentId } : {}),
       errorSummary: diagnosis.headline,
       completedAt: new Date().toISOString(),
@@ -374,6 +408,10 @@ async function deployFrontend(
     componentType: "frontend",
     status: "live",
     providerResourceId: result.projectName,
+    ...(result.projectId ? { vercelProjectId: result.projectId } : {}),
+    ...(vercel.teamId ? { teamId: vercel.teamId } : {}),
+    ...(vercel.hostingAccountId ? { hostingAccountId: vercel.hostingAccountId } : {}),
+    ...(vercel.providerAccountId ? { providerAccountId: vercel.providerAccountId } : {}),
     ...(result.deploymentId ? { providerDeploymentId: result.deploymentId } : {}),
     liveUrl: result.url ?? null,
     completedAt: new Date().toISOString(),

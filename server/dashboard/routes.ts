@@ -4,12 +4,14 @@ import {
   createSupabaseDashboardRepository,
   type DashboardRepository,
   type ListProjectsQuery,
+  type ProjectLifecycleFilter,
 } from "../db/repository.js";
-import { NORMALIZED_STATUSES, type NormalizedStatus, type Provider } from "../db/status.js";
+import { NORMALIZED_STATUSES, type EffectiveStatus, type Provider } from "../db/status.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROVIDERS = new Set<Provider>(["vercel", "render"]);
-const STATUSES = new Set<NormalizedStatus>(NORMALIZED_STATUSES);
+const STATUSES = new Set<EffectiveStatus>([...NORMALIZED_STATUSES, "deleted"]);
+const LIFECYCLES = new Set<ProjectLifecycleFilter>(["active", "archived", "deleted", "all"]);
 
 export type DashboardRouterOptions = {
   repo?: DashboardRepository;
@@ -66,7 +68,7 @@ export function createDashboardRouter(options: DashboardRouterOptions = {}): Rou
     }
 
     if (typeof req.query.status === "string" && req.query.status.trim() !== "") {
-      const status = req.query.status.trim().toLowerCase() as NormalizedStatus;
+      const status = req.query.status.trim().toLowerCase() as EffectiveStatus;
       if (!STATUSES.has(status)) {
         res.status(400).json({ error: "Invalid status filter." });
         return;
@@ -81,6 +83,24 @@ export function createDashboardRouter(options: DashboardRouterOptions = {}): Rou
         return;
       }
       query.sort = sort;
+    }
+
+    if (typeof req.query.lifecycle === "string" && req.query.lifecycle.trim() !== "") {
+      const lifecycle = req.query.lifecycle.trim().toLowerCase() as ProjectLifecycleFilter;
+      if (!LIFECYCLES.has(lifecycle)) {
+        res.status(400).json({ error: "Invalid lifecycle filter. Use active, archived, deleted, or all." });
+        return;
+      }
+      query.lifecycle = lifecycle;
+    }
+
+    if (typeof req.query.archived === "string" && req.query.archived.trim() !== "") {
+      const archived = req.query.archived.trim().toLowerCase();
+      if (archived !== "exclude" && archived !== "include" && archived !== "only") {
+        res.status(400).json({ error: "Invalid archived filter. Use exclude, include, or only." });
+        return;
+      }
+      query.archived = archived;
     }
 
     query.page = parsePositiveInt(req.query.page, 1, 10_000);
@@ -132,6 +152,29 @@ export function createDashboardRouter(options: DashboardRouterOptions = {}): Rou
       res.json(result);
     } catch {
       res.status(500).json({ error: "Could not load deployment history." });
+    }
+  });
+
+  router.get("/dashboard/projects/:id/operations", async (req, res) => {
+    const projectId = String(req.params.id);
+    if (!UUID.test(projectId)) {
+      res.status(400).json({ error: "Invalid project ID." });
+      return;
+    }
+
+    const limit = parsePositiveInt(req.query.limit, 15, 50);
+    try {
+      const project = await repo.getProjectDetails(req.authUser!.id, projectId);
+      if (!project) {
+        res.status(404).json({ error: "Project not found." });
+        return;
+      }
+      const items = repo.listProjectOperations
+        ? await repo.listProjectOperations(req.authUser!.id, projectId, limit)
+        : [];
+      res.json({ items });
+    } catch {
+      res.status(500).json({ error: "Could not load project activity." });
     }
   });
 

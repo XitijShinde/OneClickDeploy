@@ -14,6 +14,7 @@ import {
 import { screenOf } from "./lib/screen";
 import { useVercel } from "./lib/vercel";
 import { AuthCallbackPage } from "./pages/AuthCallbackPage";
+import { ConnectedAccountsPage } from "./pages/ConnectedAccountsPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { LoginPage } from "./pages/LoginPage";
 import { ProfilePage } from "./pages/ProfilePage";
@@ -64,7 +65,13 @@ function DeployWorkspace() {
     vercel.setError(
       vercelErr === "cancelled"
         ? "Vercel authorization was cancelled. Click Connect Vercel to try again."
-        : "Could not finish connecting your Vercel account. Please try again.",
+        : vercelErr === "forbidden"
+          ? "Vercel authorization did not match your signed-in account. Please try again."
+          : vercelErr === "state"
+            ? "Your Vercel authorization session expired or was already used. Please try again."
+            : vercelErr === "storage"
+              ? "Connected to Vercel, but we could not save the connection securely. Please try again."
+              : "Could not finish connecting your Vercel account. Please try again.",
     );
   }, [vercel.setError]);
 
@@ -276,6 +283,16 @@ export default function App() {
           <PageShell>
             <ProtectedRoute>
               <DashboardPage />
+            </ProtectedRoute>
+          </PageShell>
+        }
+      />
+      <Route
+        path="/dashboard/accounts"
+        element={
+          <PageShell>
+            <ProtectedRoute>
+              <ConnectedAccountsPage />
             </ProtectedRoute>
           </PageShell>
         }

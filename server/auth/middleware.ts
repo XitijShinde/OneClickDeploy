@@ -24,6 +24,8 @@ declare module "express-session" {
     vercelOwnerUserId?: string;
     // Temporary Supabase user ID captured right before redirecting to Vercel OAuth.
     pendingVercelUserId?: string;
+    // Validated internal path to return to after Vercel OAuth completes.
+    pendingVercelReturnTo?: string;
   }
 }
 

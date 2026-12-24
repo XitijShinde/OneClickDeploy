@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { Session, User } from "@supabase/supabase-js";
+import { friendlyAuthError } from "./authErrors";
 import { clearPendingDeployProject, savePostLoginRedirect } from "./pendingDeploy";
 import { safeRedirectPath } from "./redirect";
 import { isSupabaseConfigured, supabase } from "./supabase";
@@ -12,7 +13,7 @@ export type AppUser = {
   providers: string[];
 };
 
-type AuthResult = { error: string | null };
+type AuthResult = { error: string | null; retryAfterSec?: number };
 
 type AuthContextValue = {
   user: AppUser | null;
@@ -48,29 +49,6 @@ function toAppUser(user: User): AppUser {
       : [];
 
   return { id: user.id, email: user.email ?? null, name, avatarUrl, providers };
-}
-
-function friendlyAuthError(rawMessage: string, status?: number): string {
-  const msg = rawMessage.toLowerCase();
-  if (status === 429 || msg.includes("rate limit") || msg.includes("too many") || msg.includes("security purposes")) {
-    return "Too many attempts. Please wait a minute before trying again.";
-  }
-  if (msg.includes("expired")) {
-    return "That verification code has expired. Request a new 6-digit code and try again.";
-  }
-  if (msg.includes("invalid") && (msg.includes("otp") || msg.includes("token") || msg.includes("code"))) {
-    return "That verification code is incorrect. Check the 6 digits and try again.";
-  }
-  if (msg.includes("invalid email") || msg.includes("unable to validate email")) {
-    return "Enter a valid email address.";
-  }
-  if (msg.includes("provider is not enabled")) {
-    return "This sign-in method isn't enabled in Supabase yet. Contact the project administrator.";
-  }
-  if (msg.includes("network") || msg.includes("fetch")) {
-    return "Couldn't reach the authentication service. Check your connection and try again.";
-  }
-  return "Something went wrong while signing you in. Please try again.";
 }
 
 export function userInitials(user: Pick<AppUser, "name" | "email">): string {
@@ -133,7 +111,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         queryParams: { prompt: "select_account" },
       },
     });
-    return { error: error ? friendlyAuthError(error.message, error.status) : null };
+    return {
+      error: error ? friendlyAuthError(error.message, error.status, error.code).message : null,
+    };
   }, []);
 
   const sendEmailOtp = useCallback(async (email: string): Promise<AuthResult> => {
@@ -143,7 +123,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       email: normalized,
       options: { shouldCreateUser: true },
     });
-    return { error: error ? friendlyAuthError(error.message, error.status) : null };
+    if (!error) return { error: null };
+    const mapped = friendlyAuthError(error.message, error.status, error.code);
+    return { error: mapped.message, retryAfterSec: mapped.retryAfterSec };
   }, []);
 
   const verifyEmailOtp = useCallback(async (email: string, token: string): Promise<AuthResult> => {
@@ -157,7 +139,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       token: code,
       type: "email",
     });
-    if (error) return { error: friendlyAuthError(error.message, error.status) };
+    if (error) {
+      const mapped = friendlyAuthError(error.message, error.status, error.code);
+      return { error: mapped.message, retryAfterSec: mapped.retryAfterSec };
+    }
     if (data.session) setSession(data.session);
     return { error: null };
   }, []);

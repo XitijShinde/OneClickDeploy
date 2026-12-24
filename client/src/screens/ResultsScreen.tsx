@@ -150,7 +150,8 @@ export function ResultsScreen({
             className="flex flex-wrap items-center justify-between gap-3 rounded-row border border-warn-line bg-warn-bg px-4 py-2.5 text-sm text-warn-text"
           >
             <span>
-              {deploy.reason ??
+              {connection.error ??
+                deploy.reason ??
                 "Connect your Vercel account to deploy the website alongside your backend."}
             </span>
             <VercelStatus

@@ -5,6 +5,7 @@ import type { FetchLike } from "./github.js";
 const VERCEL_API_BASE = "https://api.vercel.com";
 // Vercel serverless/API request body limit is 4.5 MB; switch to /v2/files above 3.5 MB.
 export const INLINE_PAYLOAD_LIMIT_BYTES = 3_500_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 
 export type DeploymentStatus = "queued" | "building" | "ready" | "error";
 
@@ -28,13 +29,39 @@ export type CreateDeploymentResult = {
   id: string;
   url: string | null;
   status: DeploymentStatus;
+  projectId?: string | null;
+  name?: string | null;
+};
+
+export type RedeployDeploymentInput = {
+  deploymentId: string;
+  name?: string | null;
+  projectId?: string | null;
+  target?: "production" | "preview";
+  teamId?: string;
+  fetchImpl?: FetchLike;
 };
 
 export type GetDeploymentResult = {
   id: string;
   status: DeploymentStatus;
+  readyState?: string | null;
   url: string | null;
   error: string | null;
+  projectId?: string | null;
+  name?: string | null;
+  deletedAt?: number | null;
+};
+
+export type VercelProjectInfo = {
+  id: string;
+  name: string;
+  accountId: string | null;
+};
+
+export type DeleteProjectResult = {
+  deleted: true;
+  alreadyAbsent: boolean;
 };
 
 export type VercelTeam = {
@@ -51,12 +78,19 @@ export type ReachabilityResult = {
 export class VercelApiError extends Error {
   readonly status: number;
   readonly code: string | null;
+  readonly retryAfterSec: number | null;
 
-  constructor(message: string, status: number, code: string | null = null) {
+  constructor(
+    message: string,
+    status: number,
+    code: string | null = null,
+    retryAfterSec: number | null = null,
+  ) {
     super(message);
     this.name = "VercelApiError";
     this.status = status;
     this.code = code;
+    this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -76,6 +110,39 @@ function buildUrl(
 }
 
 const defaultFetch: FetchLike = (url, init) => fetch(url, init);
+
+async function fetchWithTimeout(
+  fetchImpl: FetchLike,
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+): Promise<Response> {
+  if (init.signal) return fetchImpl(url, init);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchImpl(url, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new VercelApiError("Vercel took too long to respond. Please try again.", 504, "timeout");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseRetryAfter(res: Response): number | null {
+  const raw = res.headers?.get?.("retry-after");
+  if (!raw) return null;
+  const numeric = Number(raw);
+  if (Number.isFinite(numeric) && numeric >= 0) return Math.min(3600, Math.ceil(numeric));
+  const dateMs = Date.parse(raw);
+  if (!Number.isNaN(dateMs)) {
+    return Math.min(3600, Math.max(0, Math.ceil((dateMs - Date.now()) / 1000)));
+  }
+  return null;
+}
 
 function normalizeUrl(rawUrl: unknown): string | null {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
@@ -154,7 +221,12 @@ async function parseVercelError(res: Response, fallback: string): Promise<Vercel
     // Ignore JSON parse errors and keep fallback message.
   }
 
-  return new VercelApiError(friendlyVercelError(res.status, code, rawMessage), res.status, code);
+  return new VercelApiError(
+    friendlyVercelError(res.status, code, rawMessage),
+    res.status,
+    code,
+    res.status === 429 ? parseRetryAfter(res) : null,
+  );
 }
 
 async function uploadSingleFile(
@@ -166,7 +238,7 @@ async function uploadSingleFile(
   const buffer = Buffer.from(file.data, "base64");
   const sha = crypto.createHash("sha1").update(buffer).digest("hex");
 
-  const res = await fetchImpl(buildUrl("/v2/files", teamId), {
+  const res = await fetchWithTimeout(fetchImpl, buildUrl("/v2/files", teamId), {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -175,7 +247,7 @@ async function uploadSingleFile(
       "x-vercel-digest": sha,
     },
     body: buffer,
-  });
+  }, 60_000);
 
   if (!res.ok) {
     throw await parseVercelError(res, `Failed to upload file "${file.file}" to Vercel.`);
@@ -268,7 +340,7 @@ export async function createDeployment(
     ? await Promise.all(input.files.map((f) => uploadSingleFile(token, f, input.teamId, input.fetchImpl)))
     : input.files.map((f) => ({ file: f.file, data: f.data, encoding: "base64" as const }));
 
-  const res = await (input.fetchImpl ?? defaultFetch)(buildUrl("/v13/deployments", input.teamId), {
+  const res = await fetchWithTimeout(input.fetchImpl ?? defaultFetch, buildUrl("/v13/deployments", input.teamId), {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -291,7 +363,13 @@ export async function createDeployment(
     throw await parseVercelError(res, "Vercel rejected the deployment request.");
   }
 
-  const data = (await res.json()) as { id?: string; url?: string; readyState?: string };
+  const data = (await res.json()) as {
+    id?: string;
+    url?: string;
+    readyState?: string;
+    projectId?: string;
+    name?: string;
+  };
   if (!data.id) {
     throw new VercelApiError("Vercel did not return a deployment ID.", res.status);
   }
@@ -300,6 +378,57 @@ export async function createDeployment(
     id: data.id,
     url: normalizeUrl(data.url),
     status: mapReadyState(data.readyState),
+    ...(typeof data.projectId === "string" && data.projectId ? { projectId: data.projectId } : {}),
+    ...(typeof data.name === "string" && data.name ? { name: data.name } : {}),
+  };
+}
+
+/**
+ * Redeploy an existing Vercel deployment using POST /v13/deployments with
+ * `deploymentId`. Inherits original source, settings, and environment vars
+ * from Vercel without re-uploading local files.
+ */
+export async function redeployDeployment(
+  token: string,
+  input: RedeployDeploymentInput,
+): Promise<CreateDeploymentResult> {
+  const payload: Record<string, unknown> = {
+    deploymentId: input.deploymentId,
+  };
+  if (input.name) payload.name = input.name;
+  if (input.projectId) payload.project = input.projectId;
+  if (input.target) payload.target = input.target;
+
+  const res = await fetchWithTimeout(input.fetchImpl ?? defaultFetch, buildUrl("/v13/deployments", input.teamId), {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    throw await parseVercelError(res, "Vercel rejected the redeployment request.");
+  }
+
+  const data = (await res.json()) as {
+    id?: string;
+    url?: string;
+    readyState?: string;
+    projectId?: string;
+    name?: string;
+  };
+  if (!data.id) {
+    throw new VercelApiError("Vercel did not return a deployment ID.", res.status);
+  }
+
+  return {
+    id: data.id,
+    url: normalizeUrl(data.url),
+    status: mapReadyState(data.readyState),
+    ...(typeof data.projectId === "string" && data.projectId ? { projectId: data.projectId } : {}),
+    ...(typeof data.name === "string" && data.name ? { name: data.name } : {}),
   };
 }
 
@@ -312,7 +441,7 @@ export async function getDeployment(
   teamId?: string,
   fetchImpl: FetchLike = defaultFetch,
 ): Promise<GetDeploymentResult> {
-  const res = await fetchImpl(buildUrl(`/v13/deployments/${encodeURIComponent(id)}`, teamId), {
+  const res = await fetchWithTimeout(fetchImpl, buildUrl(`/v13/deployments/${encodeURIComponent(id)}`, teamId), {
     method: "GET",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -329,6 +458,9 @@ export async function getDeployment(
     url?: string;
     alias?: string[];
     errorMessage?: string;
+    projectId?: string;
+    name?: string;
+    deletedAt?: number | null;
   };
 
   const status = mapReadyState(data.readyState);
@@ -342,6 +474,48 @@ export async function getDeployment(
     status,
     url: normalizeUrl(preferredHost),
     error: status === "error" ? (data.errorMessage ?? "Deployment failed on Vercel.") : null,
+    ...(data.readyState === "CANCELED" || data.readyState === "CANCELLING"
+      ? { readyState: data.readyState }
+      : {}),
+    ...(typeof data.projectId === "string" && data.projectId ? { projectId: data.projectId } : {}),
+    ...(typeof data.name === "string" && data.name ? { name: data.name } : {}),
+    ...(typeof data.deletedAt === "number" ? { deletedAt: data.deletedAt } : {}),
+  };
+}
+
+/**
+ * Fetch a Vercel project by stable ID (preferred) or name via GET /v9/projects/{idOrName}.
+ * Returns null ONLY when Vercel explicitly responds 404 / project_not_found.
+ * Auth (401/403), rate limit (429), 5xx, and network errors always throw.
+ */
+export async function getProject(
+  token: string,
+  idOrName: string,
+  teamId?: string,
+  fetchImpl: FetchLike = defaultFetch,
+): Promise<VercelProjectInfo | null> {
+  const res = await fetchWithTimeout(fetchImpl, buildUrl(`/v9/projects/${encodeURIComponent(idOrName)}`, teamId), {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const err = await parseVercelError(res, "Could not inspect the Vercel project.");
+    if (err.code === "project_not_found") return null;
+    throw err;
+  }
+
+  const data = (await res.json()) as { id?: string; name?: string; accountId?: string };
+  if (!data.id || !data.name) {
+    throw new VercelApiError("Vercel returned incomplete project details.", res.status);
+  }
+  return {
+    id: data.id,
+    name: data.name,
+    accountId: typeof data.accountId === "string" ? data.accountId : null,
   };
 }
 
@@ -375,7 +549,7 @@ export async function listTeams(token: string): Promise<VercelTeam[]> {
  */
 export async function checkUrlReachable(url: string, fetchImpl: FetchLike = defaultFetch): Promise<ReachabilityResult> {
   try {
-    const res = await fetchImpl(url, { method: "HEAD", redirect: "manual" });
+    const res = await fetchWithTimeout(fetchImpl, url, { method: "HEAD", redirect: "manual" }, 8_000);
     if (res.status === 401 || res.status === 403) {
       return { reachable: false, protectionDetected: true };
     }
@@ -389,11 +563,30 @@ export async function checkUrlReachable(url: string, fetchImpl: FetchLike = defa
   }
 }
 
-/** Deletes a project and its deployments, for the cleanup command. */
-export async function deleteProject(token: string, name: string, teamId?: string, fetchImpl: FetchLike = defaultFetch): Promise<void> {
-  const res = await fetchImpl(buildUrl(`/v9/projects/${encodeURIComponent(name)}`, teamId), {
+/**
+ * Permanently deletes a Vercel project and its deployments via
+ * DELETE /v9/projects/{idOrName}. Prefers stable project ID (`prj_...`).
+ * Throws on any failure other than 404 (already absent).
+ */
+export async function deleteProject(
+  token: string,
+  idOrName: string,
+  teamId?: string,
+  fetchImpl: FetchLike = defaultFetch,
+): Promise<DeleteProjectResult> {
+  const res = await fetchWithTimeout(fetchImpl, buildUrl(`/v9/projects/${encodeURIComponent(idOrName)}`, teamId), {
     method: "DELETE",
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (!res.ok && res.status !== 404) throw await parseVercelError(res, `Could not delete the Vercel project "${name}".`);
+  if (res.status === 404) {
+    return { deleted: true, alreadyAbsent: true };
+  }
+  if (!res.ok) {
+    const err = await parseVercelError(res, `Could not delete the Vercel project "${idOrName}".`);
+    if (err.code === "project_not_found") {
+      return { deleted: true, alreadyAbsent: true };
+    }
+    throw err;
+  }
+  return { deleted: true, alreadyAbsent: false };
 }
