@@ -134,6 +134,15 @@ export function LiveScreen({ deployment, plan, onDeployAnother }: Props) {
           )}
           {!site && server && <div className="mt-3"><HealthChip state={health} /></div>}
 
+          {deployment.historySaved === false && deployment.persistenceWarning && (
+            <p
+              role="note"
+              className="mt-4 rounded-row border border-warn-line bg-warn-bg px-4 py-3 text-sm text-warn-text"
+            >
+              {deployment.persistenceWarning}
+            </p>
+          )}
+
           {setup.length > 0 && (
             <>
               <p className="mt-7 text-sm text-muted">What we set up for you</p>

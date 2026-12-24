@@ -188,6 +188,15 @@ export function DeployingScreen({
           </Card>
         )}
 
+        {deployment.historySaved === false && deployment.persistenceWarning && (
+          <p
+            role="note"
+            className="rounded-row border border-warn-line bg-warn-bg px-4 py-2.5 text-sm text-warn-text"
+          >
+            {deployment.persistenceWarning}
+          </p>
+        )}
+
         <div
           className={`grid min-h-0 flex-1 gap-4 ${active.length > 1 ? "lg:grid-cols-2" : ""}`}
         >

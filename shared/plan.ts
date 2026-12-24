@@ -276,6 +276,7 @@ export const DeploymentSchema = z.object({
   projectId: z.string().min(1).max(100),
   projectName: z.string().max(100),
   ownerKey: z.string().min(1).max(200).optional(),
+  userId: z.string().min(1).max(200).optional(),
   status: z.enum(["running", "live", "failed"]),
   events: z.array(DeployEventSchema).max(60),
   services: z.array(DeployedServiceSchema).max(5),
@@ -294,6 +295,9 @@ export const DeploymentSchema = z.object({
   stages: z.array(FriendlyStageSchema).max(60).optional(),
   diagnoses: z.array(DiagnosisSchema).max(5).optional(),
   summaries: z.array(DeploySummarySchema).max(5).optional(),
+  // Phase 2 persistent database tracking. True only after DB writes succeed.
+  historySaved: z.boolean().optional(),
+  persistenceWarning: z.string().max(400).optional(),
 });
 
 export type LogLine = z.infer<typeof LogLineSchema>;

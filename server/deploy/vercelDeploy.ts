@@ -17,10 +17,15 @@ export type VercelDeployOptions = VercelAuth & {
   fetchImpl?: FetchLike;
   pollMs?: number;
   timeoutMs?: number;
+  existingProject?: { id: string; name: string }; // Update this one, so its URL stays the same.
+  // Optional callback fired immediately after Vercel creates the deployment.
+  onDeploymentCreated?: (deploymentId: string, projectName: string, projectId?: string | null) => void;
 };
 
 export type VercelDeployResult = {
   projectName: string;
+  projectId?: string | null;
+  deploymentId?: string;
   status: "live" | "failed";
   url: string | null;
   error?: string;
@@ -71,9 +76,10 @@ export async function deployToVercel(
   const files = readProjectFiles(input.projectDir, service.rootDirectory);
   if (files.length === 0) throw new Error("We found no files to upload for the frontend.");
 
-  const name = vercelProjectName(input.projectName);
+  const name = options.existingProject?.name ?? vercelProjectName(input.projectName);
   const created = await createDeployment(options.token, {
     name,
+    projectId: options.existingProject?.id,
     files,
     env: input.env,
     teamId: options.teamId,
@@ -85,6 +91,7 @@ export async function deployToVercel(
       outputDirectory: service.outputDirectory,
     },
   });
+  options.onDeploymentCreated?.(created.id, name, created.projectId ?? null);
   hooks.onUploaded?.();
 
   const follower = followVercelEvents(created.id, new Date(0), hooks.onLines, {
@@ -96,11 +103,26 @@ export async function deployToVercel(
 
   try {
     const finished = await waitForDeployment(created.id, options);
+    const verifiedProjectId = finished.projectId ?? created.projectId ?? null;
     if (finished.status !== "ready") {
-      return { projectName: name, status: "failed", url: null, error: finished.error };
+      return {
+        projectName: name,
+        projectId: verifiedProjectId,
+        deploymentId: created.id,
+        status: "failed",
+        url: null,
+        error: finished.error,
+      };
     }
     const reach = finished.url ? await checkUrlReachable(finished.url, options.fetchImpl) : null;
-    return { projectName: name, status: "live", url: finished.url, protectionDetected: reach?.protectionDetected };
+    return {
+      projectName: name,
+      projectId: verifiedProjectId,
+      deploymentId: created.id,
+      status: "live",
+      url: finished.url,
+      protectionDetected: reach?.protectionDetected,
+    };
   } finally {
     await follower.stop();
   }
@@ -115,7 +137,12 @@ async function waitForDeployment(id: string, options: VercelDeployOptions) {
       const current = await getDeployment(options.token, id, options.teamId, options.fetchImpl);
       failedChecks = 0;
       if (current.status === "ready" || current.status === "error") {
-        return { status: current.status, url: current.url, error: current.error ?? undefined };
+        return {
+          status: current.status,
+          url: current.url,
+          error: current.error ?? undefined,
+          projectId: current.projectId ?? null,
+        };
       }
     } catch (error) {
       // One bad reply isn't a failed deploy; several in a row are.
@@ -124,5 +151,5 @@ async function waitForDeployment(id: string, options: VercelDeployOptions) {
     await sleep(options.pollMs ?? 3_000);
   }
 
-  return { status: "error" as const, url: null, error: "The Vercel build didn't finish in ten minutes." };
+  return { status: "error" as const, url: null, error: "The Vercel build didn't finish in ten minutes.", projectId: null };
 }

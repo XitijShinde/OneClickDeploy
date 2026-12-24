@@ -15,7 +15,7 @@ import fullstack from "./fixtures/fullstack-express.json";
 
 const SUMMARY = "A notes app. The React page lets people write notes, and a small Express server stores them and sends them back.";
 const noop = () => {};
-const connection = { connected: true, serverToken: true };
+const connection = { connected: true, accountName: "Demo account" };
 
 const analysis = (plan: Plan | null, extra: Partial<Analysis> = {}): Analysis => ({
   phase: "done",

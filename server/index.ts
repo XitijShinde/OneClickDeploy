@@ -5,11 +5,18 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import session from "express-session";
 import { analyzerErrorHandler, createAnalyzerRouter } from "./analyzer/routes.js";
+import { createCorsMiddleware } from "./auth/middleware.js";
+import { createAuthRouter } from "./auth/routes.js";
+import { createDashboardRouter } from "./dashboard/routes.js";
+import { createSupabaseHostingAccountsRepository } from "./db/hostingAccounts.js";
+import { createSupabaseDashboardRepository } from "./db/repository.js";
 import { startProjectCleanup } from "./deploy/cleanup.js";
 import { createIntegrationRouter, readIntegrationConfigFromEnv } from "./deploy/integration.js";
 import { createDeploymentStore } from "./deploy/records.js";
 import { createDeployRouter } from "./deploy/routes.js";
 import { FileEncryptedTokenStore } from "./deploy/tokenStore.js";
+import { createHostingRouter } from "./hosting/routes.js";
+import { createProjectsRouter } from "./projects/routes.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dataDir = path.join(here, "data");
@@ -29,28 +36,44 @@ app.use(
   }),
 );
 
-// Vercel tokens are encrypted on disk with TOKEN_ENCRYPTION_KEY.
+// Vercel tokens are encrypted on disk with TOKEN_ENCRYPTION_KEY (local fallback)
+// and persisted encrypted in Supabase public.hosting_accounts for signed-in users.
 const tokenStore = new FileEncryptedTokenStore(path.join(dataDir, "vercel-tokens.json"));
+const hostingRepo = createSupabaseHostingAccountsRepository();
+const dashboardRepo = createSupabaseDashboardRepository();
+const deploymentStore = createDeploymentStore(dataDir);
+const projectsApi = createProjectsRouter({ repo: dashboardRepo, hostingRepo, store: deploymentStore });
 
+app.use("/api", createCorsMiddleware());
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true });
 });
+app.use("/api", createAuthRouter(dataDir));
+app.use("/api", createDashboardRouter({ repo: dashboardRepo }));
+app.use("/api", createHostingRouter({ hostingRepo, tokenStore }));
+app.use("/api", projectsApi.router);
 app.use("/api", createAnalyzerRouter(dataDir));
 app.use(
   "/api",
   createIntegrationRouter({
     tokenStore,
+    hostingRepo,
     getConfig: () => {
       const envConfig = readIntegrationConfigFromEnv();
       return { ...envConfig, cookieSecret: envConfig.cookieSecret || sessionSecret };
     },
   }),
 );
-app.use("/api", createDeployRouter(dataDir, createDeploymentStore(dataDir), { tokenStore }));
+app.use("/api", createDeployRouter(dataDir, deploymentStore, { tokenStore, hostingRepo, dashboardRepo }));
 app.use(analyzerErrorHandler);
 
 // Uploaded source files are removed an hour after upload.
 startProjectCleanup(path.join(dataDir, "projects"));
+
+// Best-effort startup recovery for Vercel deployments interrupted by a restart.
+if (dashboardRepo.isConfigured() && hostingRepo.isConfigured()) {
+  void projectsApi.manager.recoverInterruptedDeployments().catch(() => {});
+}
 
 if (isProduction) {
   const clientDist = path.resolve(here, "../client/dist");

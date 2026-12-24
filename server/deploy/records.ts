@@ -17,14 +17,15 @@ import {
 // stream reads it, and the cleanup command uses it to delete what we created.
 
 export type DeploymentStore = {
-  create(projectId: string, projectName: string, ownerKey?: string): Deployment;
+  create(projectId: string, projectName: string, userId?: string): Deployment;
   get(id: string): Deployment | null;
   addEvent(id: string, event: DeployEvent): void;
   addLogs(id: string, lines: LogLine[]): void;
   addStage(id: string, stage: FriendlyStage): void;
   addDiagnosis(id: string, diagnosis: Diagnosis): void;
   addSummary(id: string, summary: DeploySummary): void;
-  finish(id: string, update: Pick<Deployment, "status" | "services"> & { error?: Deployment["error"] }): void;
+  setPersistence(id: string, update: { historySaved: boolean; persistenceWarning?: string }): void;
+  finish(id: string, update: Pick<Deployment, "status" | "services"> & { error?: Deployment["error"]; historySaved?: boolean; persistenceWarning?: string }): void;
   all(): Deployment[];
 };
 
@@ -57,12 +58,12 @@ export function createDeploymentStore(dataDir: string): DeploymentStore {
   };
 
   return {
-    create(projectId, projectName, ownerKey) {
+    create(projectId, projectName, userId) {
       const record: Deployment = {
         id: crypto.randomUUID(),
         projectId,
         projectName: projectName.slice(0, 100),
-        ...(ownerKey ? { ownerKey } : {}),
+        ...(userId ? { userId } : {}),
         status: "running",
         events: [],
         services: [],
@@ -107,6 +108,16 @@ export function createDeploymentStore(dataDir: string): DeploymentStore {
       const record = live.get(id) ?? load(id);
       if (!record) return;
       save({ ...record, summaries: [...(record.summaries ?? []), summary].slice(-5) });
+    },
+
+    setPersistence(id, update) {
+      const record = live.get(id) ?? load(id);
+      if (!record) return;
+      save({
+        ...record,
+        historySaved: update.historySaved,
+        ...(update.persistenceWarning ? { persistenceWarning: update.persistenceWarning } : { persistenceWarning: undefined }),
+      });
     },
 
     finish(id, update) {

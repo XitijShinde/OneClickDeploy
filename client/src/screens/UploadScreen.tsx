@@ -1,17 +1,13 @@
 import { useRef, useState, type DragEvent } from "react";
-import { VercelStatus } from "../components/VercelStatus";
 import { Button, Chip, Icon, Logo } from "../components/ui";
-import { useDeploymentHistory, type DeploymentHistoryItem } from "../lib/deployment";
 import { SAMPLES, loadSample } from "../lib/samples";
-import type { VercelConnection } from "../lib/vercel";
 
 type Props = {
   error: string | null;
-  connection?: VercelConnection;
-  onDisconnect?: () => void;
-  onSaveToken?: (token: string) => Promise<string | null>;
-  onOpenDeployment?: (id: string) => void;
   onFile: (file: File) => void;
+  hideHeader?: boolean;
+  updating?: string; // The project picked in the dashboard to get this new version.
+  onStopUpdating?: () => void;
 };
 
 const STEPS = [
@@ -21,20 +17,9 @@ const STEPS = [
   ["Understand", "every log, in plain words"],
 ];
 
-const STATUS_TONE = { live: "ok", failed: "bad", running: "neutral" } as const;
-
-export function UploadScreen({
-  error,
-  connection = { connected: false },
-  onDisconnect = () => {},
-  onSaveToken,
-  onOpenDeployment,
-  onFile,
-}: Props) {
+export function UploadScreen({ error, onFile, hideHeader = false, updating, onStopUpdating }: Props) {
   const [sampleError, setSampleError] = useState<string | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const { items: history } = useDeploymentHistory();
 
   const trySample = async (id: string) => {
     setLoading(id);
@@ -49,27 +34,11 @@ export function UploadScreen({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="relative mx-auto flex w-full max-w-[1200px] items-center justify-between gap-4 px-8 py-5">
-        <Logo />
-        <div className="flex items-center gap-3">
-          {history.length > 0 && onOpenDeployment && (
-            <Button onClick={() => setHistoryOpen((open) => !open)} aria-expanded={historyOpen}>
-              Recent deploys ({history.length})
-            </Button>
-          )}
-          <VercelStatus connection={connection} onDisconnect={onDisconnect} onSaveToken={onSaveToken} showSetupHint />
-        </div>
-        {historyOpen && history.length > 0 && onOpenDeployment && (
-          <HistoryPopover
-            items={history}
-            onSelect={(id) => {
-              setHistoryOpen(false);
-              onOpenDeployment(id);
-            }}
-            onClose={() => setHistoryOpen(false)}
-          />
-        )}
-      </header>
+      {!hideHeader && (
+        <header className="mx-auto flex w-full max-w-[1200px] items-center px-8 py-5">
+          <Logo />
+        </header>
+      )}
 
       <main className="mx-auto grid w-full max-w-[1200px] flex-1 items-center gap-14 px-8 py-6 lg:grid-cols-[1fr_1fr]">
         <div>
@@ -88,6 +57,14 @@ export function UploadScreen({
             words.
           </p>
 
+          {updating && (
+            <p role="status" className="mt-6 flex flex-wrap items-center gap-3 text-sm">
+              <span>
+                Choose the new zip for <span className="font-medium text-accent">{updating}</span>. Its link stays the same.
+              </span>
+              <Button onClick={onStopUpdating} className="h-8 px-3">Cancel</Button>
+            </p>
+          )}
           <DropZone onFile={onFile} />
           {(error || sampleError) && (
             <p role="alert" className="mt-3">
@@ -293,70 +270,5 @@ function Host({
       <span className="text-sm">{label}</span>
       <span className={`font-mono text-xs ${hostClass}`}>→ {host}</span>
     </div>
-  );
-}
-
-function HistoryPopover({
-  items,
-  onSelect,
-  onClose,
-}: {
-  items: DeploymentHistoryItem[];
-  onSelect: (id: string) => void;
-  onClose: () => void;
-}) {
-  return (
-    <section
-      aria-label="Recent deployments"
-      className="absolute top-[74px] right-8 z-30 w-full max-w-[420px] rounded-card border border-line-strong bg-surface-1 p-4"
-    >
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <h2 className="text-sm font-medium">Recent deployments</h2>
-        <button
-          type="button"
-          onClick={onClose}
-          className="cursor-pointer text-xs text-muted hover:text-text"
-        >
-          Close
-        </button>
-      </div>
-      <ul className="max-h-[300px] space-y-2 overflow-y-auto pr-1">
-        {items.map((item) => {
-          const url =
-            item.services.find((s) => s.role === "frontend")?.url ??
-            item.services.find((s) => s.url)?.url;
-          return (
-            <li
-              key={item.id}
-              className="flex items-center justify-between gap-2 rounded-row border border-line bg-surface-2 px-3.5 py-2.5 transition-colors hover:border-line-strong"
-            >
-              <button
-                type="button"
-                onClick={() => onSelect(item.id)}
-                className="min-w-0 flex-1 cursor-pointer text-left"
-              >
-                <p className="truncate text-sm font-medium">{item.projectName}</p>
-                <p className="truncate font-mono text-xs text-muted">
-                  {new Date(item.startedAt).toLocaleString()}
-                </p>
-              </button>
-              <div className="flex shrink-0 items-center gap-2">
-                {url && (
-                  <a
-                    href={url}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    className="rounded-full border border-line px-2.5 py-1 text-xs text-text transition-colors hover:border-line-strong"
-                  >
-                    Open site
-                  </a>
-                )}
-                <Chip tone={STATUS_TONE[item.status]}>{item.status}</Chip>
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-    </section>
   );
 }

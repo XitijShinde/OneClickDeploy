@@ -58,6 +58,7 @@ function fakeRender(options: { statuses?: string[]; createStatus?: number; creat
       const status = statuses.length > 1 ? statuses.shift()! : statuses[0];
       return json([{ deploy: { id: "dep-1", status } }]);
     }
+    if (/\/deploys\/dep-2$/.test(url)) return json({ id: "dep-2", status: statuses.length > 1 ? statuses.shift()! : statuses[0] });
     if (/\/deploys$/.test(url) && method === "POST") return json({ id: "dep-2", status: "queued" }, 201);
     if (/\/env-vars$/.test(url) && method === "PUT") return json([]);
     if (/\/logs\?/.test(url)) {
@@ -219,9 +220,9 @@ describe("the shared demo service fallback", () => {
       "PATCH /services/srv-shared",
       "PUT /services/srv-shared/env-vars",
       "POST /services/srv-shared/deploys",
-      "GET /services/srv-shared/deploys?limit=1",
-      "GET /services/srv-shared/deploys?limit=1",
-      "GET /services/srv-shared/deploys?limit=1",
+      "GET /services/srv-shared/deploys/dep-2",
+      "GET /services/srv-shared/deploys/dep-2",
+      "GET /services/srv-shared/deploys/dep-2",
       "GET /services/srv-shared",
       // No request to the site itself: this test sets wakeTimeoutMs to 0.
     ]);

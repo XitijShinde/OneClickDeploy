@@ -16,7 +16,7 @@ export function savedProjectId(): string | null {
   }
 }
 
-function setSavedProjectId(id: string | null) {
+export function setSavedProjectId(id: string | null) {
   try {
     if (id) window.sessionStorage.setItem(PENDING_PROJECT_KEY, id);
     else window.sessionStorage.removeItem(PENDING_PROJECT_KEY);
@@ -148,7 +148,11 @@ export function useAnalysis() {
         if (silentOnError) {
           setSavedProjectId(null);
           projectRef.current = null;
-          setAnalysis(EMPTY);
+          setAnalysis({
+            ...EMPTY,
+            phase: "idle",
+            error: "That uploaded project expired or couldn't be restored. Upload the zip again.",
+          });
           return;
         }
         setAnalysis((current) => ({
@@ -199,7 +203,7 @@ export function useAnalysis() {
     [listen],
   );
 
-  // Restores a previously uploaded project (for example after OAuth sign-in).
+  // Restores a previously uploaded project after signing in or a refresh. Never auto-deploys.
   const resume = useCallback(
     (projectId: string) => {
       projectRef.current = projectId;
@@ -229,6 +233,12 @@ export function useAnalysis() {
     setAnalysis(EMPTY);
   }, [close]);
 
+  // Shows a friendly error on the upload screen without clearing other flows.
+  const setError = useCallback((message: string) => {
+    setSavedProjectId(null);
+    setAnalysis({ ...EMPTY, phase: "idle", error: message });
+  }, []);
+
   // The deploy screen needs the id to start a deployment for this upload.
-  return { analysis, run, resume, retry, reset, projectId: projectRef.current };
+  return { analysis, run, resume, retry, reset, setError, projectId: projectRef.current };
 }

@@ -3,7 +3,6 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
-import session from "express-session";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DeployEvent, DeploySummary, Diagnosis, FriendlyStage, LogLine, Plan } from "../../shared/plan.js";
 import { analyzeProject } from "../analyzer/analyze.js";
@@ -192,6 +191,9 @@ describe("which settings go where", () => {
   });
 });
 
+// Each test token signs in as the user of the same name.
+const asUser = { verifyToken: async (token: string) => ({ id: token, email: `${token}@example.com`, name: token, avatarUrl: null, providers: ["email"] }) };
+
 describe("the deploy route and Vercel", () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "vercel-routes-"));
   temporaryDirs.push(dataDir);
@@ -203,8 +205,14 @@ describe("the deploy route and Vercel", () => {
     fs.cpSync(path.join(projects, fixture), path.join(dir, "src"), { recursive: true });
     fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify({ hash: "h", name: fixture, withheldSecretFiles: [] }));
 
+    const testUser = { id: "user-vercel-test", email: "test@example.com", name: "Test", avatarUrl: null, providers: ["google"] };
     const app = express();
-    app.use("/api", createDeployRouter(dataDir, createDeploymentStore(dataDir)));
+    app.use(
+      "/api",
+      createDeployRouter(dataDir, createDeploymentStore(dataDir), {
+        auth: { verifyToken: async (token) => (token === "test-token" ? testUser : null) },
+      }),
+    );
     const server = await new Promise<http.Server>((resolve) => {
       const started = app.listen(0, () => resolve(started));
     });
@@ -212,7 +220,7 @@ describe("the deploy route and Vercel", () => {
       const port = (server.address() as { port: number }).port;
       const response = await fetch(`http://127.0.0.1:${port}/api/projects/${projectId}/deploy`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", Authorization: "Bearer test-token" },
         body: JSON.stringify(body ?? {}),
       });
       return { status: response.status, body: await response.json() };
@@ -237,7 +245,7 @@ describe("the deploy route and Vercel", () => {
 
   it("lists saved deployments newest first without log payloads", async () => {
     const store = createDeploymentStore(dataDir);
-    const older = store.create(projectId, "older-site");
+    const older = store.create(projectId, "older-site", "owner_list");
     store.addLogs(older.id, [{ service: "frontend", platform: "vercel", ts: "2026-01-01T00:00:00Z", text: "secret-log", level: "info" }]);
     store.finish(older.id, {
       status: "live",
@@ -246,7 +254,7 @@ describe("the deploy route and Vercel", () => {
 
     // Ensure a strictly newer startedAt timestamp on the second record.
     await new Promise((resolve) => setTimeout(resolve, 10));
-    const newer = store.create(projectId, "newer-site");
+    const newer = store.create(projectId, "newer-site", "owner_list");
     store.finish(newer.id, {
       status: "failed",
       services: [],
@@ -254,13 +262,13 @@ describe("the deploy route and Vercel", () => {
     });
 
     const app = express();
-    app.use("/api", createDeployRouter(dataDir, store));
+    app.use("/api", createDeployRouter(dataDir, store, { auth: asUser }));
     const server = await new Promise<http.Server>((resolve) => {
       const started = app.listen(0, () => resolve(started));
     });
     try {
       const port = (server.address() as { port: number }).port;
-      const response = await fetch(`http://127.0.0.1:${port}/api/deployments`);
+      const response = await fetch(`http://127.0.0.1:${port}/api/deployments`, { headers: { Authorization: "Bearer owner_list" } });
       expect(response.status).toBe(200);
       const body = (await response.json()) as {
         deployments: Array<{ id: string; projectName: string; status: string; logs?: unknown; error?: { message: string } }>;
@@ -285,6 +293,7 @@ describe("the deploy route and Vercel", () => {
       "/api",
       createDeployRouter(dataDir, createDeploymentStore(dataDir), {
         rateLimit: { maxRequests: 2, windowMs: 60_000 },
+        auth: asUser,
       }),
     );
     const server = await new Promise<http.Server>((resolve) => {
@@ -293,9 +302,9 @@ describe("the deploy route and Vercel", () => {
     try {
       const port = (server.address() as { port: number }).port;
       const url = `http://127.0.0.1:${port}/api/projects/${projectId}/deploy`;
-      const first = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-      const second = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-      const third = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      const first = await fetch(url, { method: "POST", headers: { "content-type": "application/json", Authorization: "Bearer owner_a" }, body: "{}" });
+      const second = await fetch(url, { method: "POST", headers: { "content-type": "application/json", Authorization: "Bearer owner_a" }, body: "{}" });
+      const third = await fetch(url, { method: "POST", headers: { "content-type": "application/json", Authorization: "Bearer owner_a" }, body: "{}" });
 
       expect(first.status).toBe(401);
       expect(second.status).toBe(401);
@@ -306,7 +315,7 @@ describe("the deploy route and Vercel", () => {
     }
   });
 
-  it("enforces session ownership and supports checkReachable=true", async () => {
+  it("lets only the signed-in owner see a deployment, and supports checkReachable=true", async () => {
     const store = createDeploymentStore(dataDir);
     const ownedByA = store.create(projectId, "site-a", "owner_a");
     store.finish(ownedByA.id, {
@@ -321,19 +330,7 @@ describe("the deploy route and Vercel", () => {
     }
 
     const app = express();
-    app.use(
-      session({
-        secret: "test-secret",
-        resave: false,
-        saveUninitialized: false,
-      }),
-    );
-    app.use((req, _res, next) => {
-      const owner = req.headers["x-test-owner"];
-      if (typeof owner === "string") req.session.deployOwnerId = owner;
-      next();
-    });
-    app.use("/api", createDeployRouter(dataDir, store));
+    app.use("/api", createDeployRouter(dataDir, store, { auth: asUser }));
 
     const server = await new Promise<http.Server>((resolve) => {
       const started = app.listen(0, () => resolve(started));
@@ -342,8 +339,10 @@ describe("the deploy route and Vercel", () => {
     try {
       const port = (server.address() as { port: number }).port;
 
+      expect((await originalFetch(`http://127.0.0.1:${port}/api/deployments`)).status).toBe(401);
+
       const listA = await originalFetch(`http://127.0.0.1:${port}/api/deployments`, {
-        headers: { "x-test-owner": "owner_a" },
+        headers: { Authorization: "Bearer owner_a" },
       });
       expect(listA.status).toBe(200);
       expect(((await listA.json()) as { deployments: Array<{ projectName: string }> }).deployments.map((d) => d.projectName)).toEqual([
@@ -351,18 +350,18 @@ describe("the deploy route and Vercel", () => {
       ]);
 
       const forbiddenGet = await originalFetch(`http://127.0.0.1:${port}/api/deployments/${ownedByA.id}`, {
-        headers: { "x-test-owner": "owner_b" },
+        headers: { Authorization: "Bearer owner_b" },
       });
       expect(forbiddenGet.status).toBe(403);
 
       const forbiddenStream = await originalFetch(`http://127.0.0.1:${port}/api/deployments/${ownedByA.id}/stream`, {
-        headers: { "x-test-owner": "owner_b" },
+        headers: { Authorization: "Bearer owner_b" },
       });
       expect(forbiddenStream.status).toBe(403);
 
       globalThis.fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 200 })) as unknown as typeof fetch;
       const reachRes = await originalFetch(`http://127.0.0.1:${port}/api/deployments/${ownedByA.id}?checkReachable=true`, {
-        headers: { "x-test-owner": "owner_a" },
+        headers: { Authorization: "Bearer owner_a" },
       });
       expect(reachRes.status).toBe(200);
       expect(await reachRes.json()).toMatchObject({

@@ -53,13 +53,18 @@ export async function fetchVercelEvents(
   if (teamId) query.set("teamId", teamId);
 
   let response: Response;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
   try {
     response = await fetchImpl(`${API_BASE}/v3/deployments/${encodeURIComponent(deploymentId)}/events?${query}`, {
       method: "GET",
       headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      signal: controller.signal,
     });
   } catch {
     return { lines: [], newest: since };
+  } finally {
+    clearTimeout(timer);
   }
   if (!response.ok) return { lines: [], newest: since };
 

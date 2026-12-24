@@ -8,7 +8,8 @@ import { deleteProject } from "./deploy/vercel.js";
 // Test deploys leave a repository and a Render service behind. This removes the
 // ones older than a day. The shared fallback service is never touched: that is
 // enforced inside deleteService, not just here.
-// Usage: npm run cleanup-deploys [-- --hours 24] [-- --dry-run]
+// Projects of signed-in users are kept, because they come back to update them.
+// Usage: npm run cleanup-deploys [-- --hours 24] [-- --dry-run] [-- --include-users]
 const args = process.argv.slice(2);
 const flag = (name: string) => {
   const index = args.indexOf(`--${name}`);
@@ -17,17 +18,19 @@ const flag = (name: string) => {
 
 const hours = Number(flag("hours") ?? 24);
 const dryRun = args.includes("--dry-run");
+const includeUsers = args.includes("--include-users");
 const cutoff = Date.now() - hours * 60 * 60 * 1000;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const store = createDeploymentStore(path.join(here, "data"));
 
 const old = store.all().filter((record) => {
+  if (record.userId && !includeUsers) return false;
   const started = Date.parse(record.startedAt);
   return Number.isFinite(started) && started < cutoff;
 });
 
-console.log(`${store.all().length} deployment(s) on record, ${old.length} older than ${hours}h.`);
+console.log(`${store.all().length} deployment(s) on record, ${old.length} to delete (older than ${hours}h${includeUsers ? "" : ", users' projects kept"}).`);
 if (dryRun) console.log("Dry run: nothing will be deleted.");
 
 let removed = 0;

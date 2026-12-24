@@ -1,17 +1,82 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { VercelConnection } from "../lib/vercel";
+import { Icon, Spinner } from "./ui";
 
 const PILL =
   "inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line px-4 text-sm transition-colors hover:border-line-strong";
 
+// The connected account as a button. Its menu holds Log out.
+function AccountMenu({ label, note, onLogout }: { label: string; note: string; onLogout: () => void }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!box.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [open]);
+
+  return (
+    <div ref={box} className="relative">
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className={`${PILL} text-muted`}
+      >
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent" />
+        <span className="max-w-[200px] truncate">{label}</span>
+        <Icon name="chevron" size={13} className={`transition-transform ${open ? "-rotate-90" : "rotate-90"}`} />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          aria-label="Vercel account"
+          className="absolute top-[48px] right-0 z-30 w-[260px] rounded-card border border-line-strong bg-surface-1 p-3 text-left"
+        >
+          <p className="text-xs leading-relaxed text-muted">{note}</p>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onLogout();
+            }}
+            className="mt-3 w-full cursor-pointer rounded-full border border-line bg-surface-2 px-3 py-2 text-sm text-text transition-colors hover:border-line-strong"
+          >
+            Log out of Vercel
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Which Vercel account websites deploy to. The token itself stays on the server.
 export function VercelStatus({
   connection,
+  loading = false,
+  connecting = false,
+  onConnect,
   onDisconnect,
   onSaveToken,
   showSetupHint = false,
 }: {
   connection: VercelConnection;
+  loading?: boolean;
+  connecting?: boolean;
+  onConnect?: () => void;
   onDisconnect: () => void;
   onSaveToken?: (token: string) => Promise<string | null>;
   showSetupHint?: boolean;
@@ -22,29 +87,22 @@ export function VercelStatus({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  if (connection.connected) {
-    if (connection.serverToken) {
-      return (
-        <span className={`${PILL} cursor-default text-muted hover:border-line`}>
-          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent" />
-          Vercel ready
-        </span>
-      );
-    }
+  if (loading && !connection.connected) {
     return (
-      <div className="inline-flex h-10 items-center gap-2 rounded-full border border-line pr-1.5 pl-4 text-sm">
-        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent" />
-        <span className="max-w-[200px] truncate">
-          Connected as {connection.accountName ?? "Vercel"}
-        </span>
-        <button
-          type="button"
-          onClick={onDisconnect}
-          className="cursor-pointer rounded-full border border-line bg-surface-2 px-3 py-1 text-xs text-muted transition-colors hover:border-line-strong hover:text-text"
-        >
-          Disconnect
-        </button>
-      </div>
+      <span className="inline-flex h-10 items-center gap-2 rounded-full border border-line px-4 text-xs text-muted">
+        <Spinner />
+        <span>Checking Vercel…</span>
+      </span>
+    );
+  }
+
+  if (connection.connected) {
+    return (
+      <AccountMenu
+        label={`Connected as ${connection.accountName ?? "Vercel"}`}
+        note="Websites deploy to this Vercel account. Logging out here doesn't remove any site."
+        onLogout={onDisconnect}
+      />
     );
   }
 
@@ -65,16 +123,27 @@ export function VercelStatus({
 
   if (!connection.canConnect && !connection.allowPastedToken && !showSetupHint) return null;
 
-  // Connecting leaves the page, so it is best done before uploading.
   return (
-    <div className="relative flex items-center gap-2">
+    <div className="relative flex flex-wrap items-center gap-2">
       {connection.canConnect ? (
-        <a
-          href="/api/integrations/vercel/install"
-          className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line-strong bg-surface-1 px-4 text-sm font-medium text-text transition-colors hover:border-accent"
-        >
-          Connect Vercel
-        </a>
+        onConnect ? (
+          <button
+            type="button"
+            onClick={onConnect}
+            disabled={connecting}
+            className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line-strong bg-surface-1 px-4 text-sm font-medium text-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {connecting && <Spinner />}
+            <span>{connecting ? "Connecting…" : "Connect Vercel"}</span>
+          </button>
+        ) : (
+          <a
+            href="/api/integrations/vercel/install"
+            className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line-strong bg-surface-1 px-4 text-sm font-medium text-text transition-colors hover:border-accent"
+          >
+            Connect Vercel
+          </a>
+        )
       ) : (
         showSetupHint && (
           <button
@@ -90,6 +159,7 @@ export function VercelStatus({
           </button>
         )
       )}
+
       {connection.allowPastedToken && onSaveToken && (
         <button
           type="button"
@@ -104,23 +174,23 @@ export function VercelStatus({
           Paste token
         </button>
       )}
+
       {setupOpen && !connection.canConnect && (
         <div
           role="dialog"
           aria-label="Vercel integration setup"
-          className="absolute top-[48px] right-0 z-30 w-[340px] rounded-card border border-line-strong bg-surface-1 p-4 text-left text-xs leading-relaxed text-muted"
+          className="absolute top-[48px] right-0 z-30 w-[330px] rounded-card border border-line-strong bg-surface-1 p-4 text-left text-xs leading-relaxed text-muted"
         >
           <p className="font-medium text-text">Vercel sign-in isn&apos;t configured on the server yet.</p>
           <p className="mt-1.5">
             Set <code className="font-mono text-text">VERCEL_INTEGRATION_CLIENT_ID</code>,{" "}
             <code className="font-mono text-text">VERCEL_INTEGRATION_CLIENT_SECRET</code>, and{" "}
             <code className="font-mono text-text">VERCEL_INTEGRATION_SLUG</code> in{" "}
-            <code className="font-mono text-text">.env</code>, then restart <code className="font-mono text-text">npm run dev</code>.
+            <code className="font-mono text-text">.env</code>, then restart{" "}
+            <code className="font-mono text-text">npm run dev</code>.
           </p>
           <p className="mt-1.5">
-            Or set <code className="font-mono text-text">ALLOW_PASTED_TOKEN=true</code> (or{" "}
-            <code className="font-mono text-text">ALLOW_DEV_VERCEL_TOKEN=true</code> +{" "}
-            <code className="font-mono text-text">VERCEL_TOKEN</code>).
+            Or set <code className="font-mono text-text">ALLOW_PASTED_TOKEN=true</code> to paste a token here.
           </p>
           <div className="mt-3 flex justify-end">
             <button
@@ -133,6 +203,7 @@ export function VercelStatus({
           </div>
         </div>
       )}
+
       {pasteOpen && connection.allowPastedToken && onSaveToken && (
         <form
           onSubmit={submitToken}
@@ -146,7 +217,7 @@ export function VercelStatus({
               value={token}
               onChange={(event) => setToken(event.target.value)}
               placeholder="Paste token…"
-              className="mt-1.5 h-9 w-full rounded-row border border-line bg-surface-2 px-3 font-mono text-xs text-text focus:border-line-strong"
+              className="mt-1.5 h-9 w-full rounded-row border border-line bg-surface-2 px-3 font-mono text-xs text-text focus:border-accent"
             />
           </label>
           {error && <p className="mt-2 text-xs text-bad-text">{error}</p>}
