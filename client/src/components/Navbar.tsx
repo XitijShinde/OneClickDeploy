@@ -124,6 +124,14 @@ export function Navbar({ onHomeClick }: { onHomeClick?: () => void }) {
                     </Link>
                     <Link
                       role="menuitem"
+                      to="/dashboard/accounts"
+                      onClick={() => setMenuOpen(false)}
+                      className="rounded-row px-3 py-2 text-sm text-text transition-colors hover:bg-surface-2"
+                    >
+                      Connected Accounts
+                    </Link>
+                    <Link
+                      role="menuitem"
                       to="/profile"
                       onClick={() => setMenuOpen(false)}
                       className="rounded-row px-3 py-2 text-sm text-text transition-colors hover:bg-surface-2"
@@ -203,6 +211,13 @@ export function Navbar({ onHomeClick }: { onHomeClick?: () => void }) {
                     {user.email && <p className="truncate font-mono text-xs text-muted">{user.email}</p>}
                   </div>
                 </div>
+                <Link
+                  to="/dashboard/accounts"
+                  onClick={() => setMobileOpen(false)}
+                  className="text-sm text-muted"
+                >
+                  Connected Accounts
+                </Link>
                 <Link
                   to="/profile"
                   onClick={() => setMobileOpen(false)}

@@ -5,6 +5,10 @@ import type { DeployEvent, Deployment, Plan } from "../../shared/plan.js";
 import { createRequireAuth, type AuthMiddlewareOptions } from "../auth/middleware.js";
 import { analyzeProject } from "../analyzer/analyze.js";
 import {
+  createSupabaseHostingAccountsRepository,
+  type HostingAccountsRepository,
+} from "../db/hostingAccounts.js";
+import {
   createSupabaseDashboardRepository,
   type CreateDeploymentComponentInput,
   type DashboardRepository,
@@ -19,7 +23,7 @@ import { readIntegrationConfigFromEnv, type IntegrationConfig } from "./integrat
 import { createDeployRateLimiter, type RateLimitOptions } from "./rateLimit.js";
 import { createDeploymentStore, type DeploymentStore } from "./records.js";
 import type { TokenStore } from "./tokenStore.js";
-import { resolveVercelAuth, type VercelAuth } from "./vercelAuth.js";
+import { resolveVercelAuthForUser, type VercelAuth } from "./vercelAuth.js";
 
 // Deploying takes minutes, so the POST returns an id straight away and the work
 // carries on in the background. The website follows it on the stream route.
@@ -41,7 +45,61 @@ export type DeployRouterOptions = {
   rateLimit?: RateLimitOptions;
   auth?: AuthMiddlewareOptions;
   dashboardRepo?: DashboardRepository;
+  hostingRepo?: HostingAccountsRepository;
 };
+
+function sanitizeEvent(event: DeployEvent): DeployEvent {
+  return { ...event, detail: sanitizeSensitiveText(event.detail, [], 300) };
+}
+
+function sanitizeDiagnosis(diagnosis: NonNullable<Deployment["diagnoses"]>[number]) {
+  return {
+    ...diagnosis,
+    headline: sanitizeSensitiveText(diagnosis.headline, [], 200),
+    whatHappened: sanitizeSensitiveText(diagnosis.whatHappened, [], 600),
+    fixSteps: diagnosis.fixSteps.map((step) => sanitizeSensitiveText(step, [], 300)),
+    ...(diagnosis.errorLines
+      ? { errorLines: diagnosis.errorLines.map((line) => sanitizeSensitiveText(line, [], 500)) }
+      : {}),
+    ...(diagnosis.codeFix
+      ? {
+          codeFix: {
+            ...diagnosis.codeFix,
+            before: sanitizeSensitiveText(diagnosis.codeFix.before, [], 3000),
+            after: sanitizeSensitiveText(diagnosis.codeFix.after, [], 3000),
+          },
+        }
+      : {}),
+  };
+}
+
+function sanitizeSummary(summary: NonNullable<Deployment["summaries"]>[number]) {
+  return { ...summary, message: sanitizeSensitiveText(summary.message, [], 300) };
+}
+
+function sanitizeError(error: NonNullable<Deployment["error"]>) {
+  return {
+    message: sanitizeSensitiveText(error.message, [], 600),
+    ...(error.explanation ? { explanation: sanitizeSensitiveText(error.explanation, [], 1200) } : {}),
+    logs: error.logs.map((line) => sanitizeSensitiveText(line, [], 500)),
+  };
+}
+
+function sanitizeDeploymentForClient(record: Deployment): Deployment {
+  return {
+    ...record,
+    events: record.events.map(sanitizeEvent),
+    ...(record.logs
+      ? { logs: record.logs.map((line) => ({ ...line, text: sanitizeSensitiveText(line.text, [], 500) })) }
+      : {}),
+    ...(record.diagnoses ? { diagnoses: record.diagnoses.map(sanitizeDiagnosis) } : {}),
+    ...(record.summaries ? { summaries: record.summaries.map(sanitizeSummary) } : {}),
+    ...(record.error ? { error: sanitizeError(record.error) } : {}),
+    ...(record.persistenceWarning
+      ? { persistenceWarning: sanitizeSensitiveText(record.persistenceWarning, [], 400) }
+      : {}),
+  };
+}
 
 const DB_NOT_CONFIGURED_WARNING =
   "Deployment started, but dashboard history isn't configured on the server yet.";
@@ -73,6 +131,7 @@ export function createDeployRouter(
   const requireAuth = createRequireAuth(options.auth);
   const limiter = createDeployRateLimiter(options.rateLimit);
   const dashboardRepo = options.dashboardRepo ?? createSupabaseDashboardRepository();
+  const hostingRepo = options.hostingRepo ?? createSupabaseHostingAccountsRepository();
 
   router.post("/projects/:id/deploy", requireAuth, express.json({ limit: "64kb" }), limiter, async (req, res) => {
     const id = String(req.params.id);
@@ -120,23 +179,24 @@ export function createDeployRouter(
 
     let vercel: VercelAuth | null = null;
     if (frontendsOf(plan).length > 0) {
-      if (req.session?.vercel && req.session.vercelOwnerUserId && req.session.vercelOwnerUserId !== userId) {
-        res.status(403).json({
-          error: "The connected Vercel account belongs to another signed-in user. Disconnect and reconnect your own Vercel account.",
+      const config = (options.getIntegrationConfig ?? readIntegrationConfigFromEnv)();
+      const found = await resolveVercelAuthForUser(
+        req,
+        userId,
+        options.tokenStore,
+        hostingRepo,
+        config,
+      );
+      vercel = found.auth;
+      // A backend can still deploy alone; a website with no account can't.
+      if (!vercel && (found.error || backendsOf(plan).length === 0)) {
+        res.status(found.status === "invalid" ? 403 : 401).json({
+          error: found.error ?? "Connect your Vercel account before deploying.",
         });
         return;
       }
 
-      const config = (options.getIntegrationConfig ?? readIntegrationConfigFromEnv)();
-      const found = await resolveVercelAuth(req, options.tokenStore, config);
-      vercel = found.auth;
-      // A backend can still deploy alone; a website with no account can't.
-      if (!vercel && (found.error || backendsOf(plan).length === 0)) {
-        res.status(401).json({ error: found.error ?? "Connect your Vercel account before deploying." });
-        return;
-      }
-
-      if (req.session?.vercel && !req.session.vercelOwnerUserId) {
+      if (req.session?.vercel && !req.session.vercelOwnerUserId && !hostingRepo.isConfigured()) {
         req.session.vercelOwnerUserId = userId;
         await new Promise<void>((resolve) => req.session.save(() => resolve()));
       }
@@ -195,7 +255,7 @@ export function createDeployRouter(
       record.id,
       { projectDir, projectName: meta.name, plan, cacheDir, envVars, vercel },
       store,
-      initialHistorySaved ? { userId, repo: dashboardRepo, components } : undefined,
+      initialHistorySaved ? { userId, repo: dashboardRepo, components, hostingRepo } : undefined,
     );
   });
 
@@ -209,17 +269,7 @@ export function createDeployRouter(
       res.status(403).json({ error: "You do not have access to this deployment." });
       return;
     }
-    // Always re-sanitize logs on read before sending to the browser.
-    const sanitized: Deployment = record.logs
-      ? {
-          ...record,
-          logs: record.logs.map((line) => ({
-            ...line,
-            text: sanitizeSensitiveText(line.text, [], 500),
-          })),
-        }
-      : record;
-    res.json(sanitized satisfies Deployment);
+    res.json(sanitizeDeploymentForClient(record) satisfies Deployment);
   });
 
   // The same record, followed live. Same event style as the analyzer's stream.
@@ -258,30 +308,41 @@ export function createDeployRouter(
       const record = store.get(id);
       if (!record || !open) return stop();
 
-      for (const event of record.events.slice(sent.events)) send("deploy_event", event);
+      for (const event of record.events.slice(sent.events)) send("deploy_event", sanitizeEvent(event));
       sent.events = record.events.length;
 
       const logs = record.logs ?? [];
       const dropped = record.logsDropped ?? 0;
-      for (const line of logs.slice(Math.max(0, sent.logs - dropped))) send("log", { service: line.service, line });
+      for (const line of logs.slice(Math.max(0, sent.logs - dropped))) {
+        send("log", {
+          service: line.service,
+          line: { ...line, text: sanitizeSensitiveText(line.text, [], 500) },
+        });
+      }
       sent.logs = dropped + logs.length;
 
       for (const stage of (record.stages ?? []).slice(sent.stages)) send("stage", stage);
       sent.stages = record.stages?.length ?? 0;
 
-      for (const diagnosis of (record.diagnoses ?? []).slice(sent.diagnoses)) send("diagnosis", diagnosis);
+      for (const diagnosis of (record.diagnoses ?? []).slice(sent.diagnoses)) {
+        send("diagnosis", sanitizeDiagnosis(diagnosis));
+      }
       sent.diagnoses = record.diagnoses?.length ?? 0;
 
-      for (const summary of (record.summaries ?? []).slice(sent.summaries)) send("summary", summary);
+      for (const summary of (record.summaries ?? []).slice(sent.summaries)) {
+        send("summary", sanitizeSummary(summary));
+      }
       sent.summaries = record.summaries?.length ?? 0;
 
       if (record.status !== "running") {
         send("deploy_done", {
           status: record.status,
           services: record.services,
-          error: record.error ?? null,
+          error: record.error ? sanitizeError(record.error) : null,
           ...(record.historySaved !== undefined ? { historySaved: record.historySaved } : {}),
-          ...(record.persistenceWarning ? { persistenceWarning: record.persistenceWarning } : {}),
+          ...(record.persistenceWarning
+            ? { persistenceWarning: sanitizeSensitiveText(record.persistenceWarning, [], 400) }
+            : {}),
         });
         stop();
       }
@@ -307,7 +368,11 @@ type PersistenceContext = {
   userId: string;
   repo: DashboardRepository;
   components: CreateDeploymentComponentInput[];
+  hostingRepo?: HostingAccountsRepository;
 };
+
+const VERCEL_CREDENTIAL_FAILURE =
+  /rejected your credentials|sign-in is no longer valid|invalid token|unauthorized|401|403|denied access/i;
 
 /** Runs one deployment, writing everything it learns into the record and Supabase. */
 export async function runDeployment(
@@ -319,7 +384,10 @@ export async function runDeployment(
   const extraSecrets = [
     ...Object.values(options.envVars ?? {}),
     ...(options.vercel?.token ? [options.vercel.token] : []),
-  ];
+    process.env.RENDER_API_KEY ?? "",
+    process.env.GITHUB_TOKEN ?? "",
+  ].filter(Boolean);
+  const cleanText = (text: string, maxLen = 600) => sanitizeSensitiveText(text, extraSecrets, maxLen);
   const finalized = new Set<string>();
   let persistenceOk = Boolean(persistence);
   let persistenceWarning: string | undefined;
@@ -341,12 +409,32 @@ export async function runDeployment(
             status: update.status,
             providerDeploymentId: update.providerDeploymentId,
             providerResourceId: update.providerResourceId,
+            vercelProjectId: update.vercelProjectId,
+            teamId: update.teamId,
+            hostingAccountId: update.hostingAccountId,
+            providerAccountId: update.providerAccountId,
             liveUrl: update.liveUrl,
             errorSummary: update.errorSummary,
             completedAt: update.completedAt,
             extraSecrets,
           },
         );
+        if (
+          persistence.hostingRepo?.isConfigured() &&
+          update.provider === "vercel" &&
+          update.status === "failed" &&
+          update.errorSummary &&
+          VERCEL_CREDENTIAL_FAILURE.test(update.errorSummary)
+        ) {
+          await persistence.hostingRepo
+            .markStatus(
+              persistence.userId,
+              "vercel",
+              "invalid",
+              "Your Vercel credentials expired or were revoked. Please reconnect Vercel.",
+            )
+            .catch(() => {});
+        }
       } catch {
         console.error("Dashboard persistence update failed.");
         persistenceOk = false;
@@ -371,12 +459,17 @@ export async function runDeployment(
     }
   };
 
-  const onEvent = (event: DeployEvent) => store.addEvent(deploymentId, event);
+  const onEvent = (event: DeployEvent) =>
+    store.addEvent(deploymentId, { ...event, detail: cleanText(event.detail, 300) });
   const reporter: Reporter = {
-    onLogs: (lines) => store.addLogs(deploymentId, lines),
+    onLogs: (lines) =>
+      store.addLogs(
+        deploymentId,
+        lines.map((line) => ({ ...line, text: cleanText(line.text, 500) })),
+      ),
     onStage: (stage) => store.addStage(deploymentId, stage),
-    onDiagnosis: (diagnosis) => store.addDiagnosis(deploymentId, diagnosis),
-    onSummary: (summary) => store.addSummary(deploymentId, summary),
+    onDiagnosis: (diagnosis) => store.addDiagnosis(deploymentId, sanitizeDiagnosis(diagnosis)),
+    onSummary: (summary) => store.addSummary(deploymentId, sanitizeSummary(summary)),
     onComponentUpdate: enqueueUpdate,
   };
 
@@ -394,11 +487,11 @@ export async function runDeployment(
     store.finish(deploymentId, {
       status: result.status,
       services: result.services,
-      error: result.error,
+      ...(result.error ? { error: sanitizeError(result.error) } : {}),
       ...persistenceFields,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "The deployment stopped unexpectedly.";
+    const message = cleanText(error instanceof Error ? error.message : "The deployment stopped unexpectedly.", 600);
     finalizeRemaining(message);
     await queue;
     const persistenceFields = persistence
@@ -410,7 +503,7 @@ export async function runDeployment(
     store.finish(deploymentId, {
       status: "failed",
       services: [],
-      error: { message: message.slice(0, 600), logs: [] },
+      error: { message, logs: [] },
       ...persistenceFields,
     });
   }

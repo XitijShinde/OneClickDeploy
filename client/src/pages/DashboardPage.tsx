@@ -1,29 +1,40 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Avatar } from "../components/Navbar";
+import { ProjectActionsMenu } from "../components/ProjectActionsMenu";
 import {
   ProviderBadge,
   StatusBadge,
+  deletionOriginLabel,
   displayHost,
   formatTimestamp,
+  historicalOutcomeLabel,
   projectTypeLabel,
   safeExternalUrl,
 } from "../components/StatusBadge";
-import { Button, Card, CopyButton, Icon } from "../components/ui";
+import { Button, Card, Chip, CopyButton, Icon, Spinner } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import {
   DashboardApiError,
+  archiveDashboardProject,
+  deleteHostedVercelProject,
   fetchDashboardOverview,
   fetchDashboardProjects,
+  redeployVercelProject,
+  renameDashboardProject,
+  restoreDashboardProject,
+  syncAllDashboardProjects,
+  syncDashboardProject,
   type ComponentDeploymentRecord,
   type DashboardOverview,
+  type EffectiveStatus,
   type ListProjectsResult,
-  type NormalizedStatus,
+  type ProjectLifecycleFilter,
   type ProjectListItem,
   type Provider,
 } from "../lib/dashboard";
 
-const STATUS_OPTIONS: Array<{ value: NormalizedStatus | ""; label: string }> = [
+const STATUS_OPTIONS: Array<{ value: EffectiveStatus | ""; label: string }> = [
   { value: "", label: "All statuses" },
   { value: "live", label: "Live" },
   { value: "queued", label: "Queued" },
@@ -31,6 +42,7 @@ const STATUS_OPTIONS: Array<{ value: NormalizedStatus | ""; label: string }> = [
   { value: "deploying", label: "Deploying" },
   { value: "failed", label: "Failed" },
   { value: "cancelled", label: "Cancelled" },
+  { value: "deleted", label: "Deleted" },
 ];
 
 const PROVIDER_OPTIONS: Array<{ value: Provider | ""; label: string }> = [
@@ -39,8 +51,22 @@ const PROVIDER_OPTIONS: Array<{ value: Provider | ""; label: string }> = [
   { value: "render", label: "Render" },
 ];
 
+const LIFECYCLE_OPTIONS: Array<{ value: ProjectLifecycleFilter; label: string }> = [
+  { value: "active", label: "Active projects" },
+  { value: "archived", label: "Archived projects" },
+  { value: "deleted", label: "Deleted projects" },
+  { value: "all", label: "All projects" },
+];
+
 const POLL_MS = 10_000;
 const PAGE_SIZE = 8;
+
+type NoticeBanner = {
+  tone: "ok" | "warn" | "bad";
+  text: string;
+  linkTo?: string;
+  linkLabel?: string;
+};
 
 export function DashboardPage() {
   const { user, signOut, getAccessToken } = useAuth();
@@ -52,11 +78,16 @@ export function DashboardPage() {
   const [projectsLoading, setProjectsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [dbUnavailable, setDbUnavailable] = useState(false);
+  const [notice, setNotice] = useState<NoticeBanner | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [busyProjectId, setBusyProjectId] = useState<string | null>(null);
+  const autoSyncedRef = useRef(false);
 
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [provider, setProvider] = useState<Provider | "">("");
-  const [status, setStatus] = useState<NormalizedStatus | "">("");
+  const [status, setStatus] = useState<EffectiveStatus | "">("");
+  const [lifecycle, setLifecycle] = useState<ProjectLifecycleFilter>("active");
   const [sort, setSort] = useState<"newest" | "oldest">("newest");
   const [page, setPage] = useState(1);
 
@@ -100,7 +131,7 @@ export function DashboardPage() {
         if (!token) return;
         const data = await fetchDashboardProjects(
           token,
-          { search, provider, status, sort, page, pageSize: PAGE_SIZE },
+          { search, provider, status, lifecycle, sort, page, pageSize: PAGE_SIZE },
           signal,
         );
         setProjects(data);
@@ -116,7 +147,7 @@ export function DashboardPage() {
         if (!silent && !signal?.aborted) setProjectsLoading(false);
       }
     },
-    [getAccessToken, page, provider, search, sort, status],
+    [getAccessToken, lifecycle, page, provider, search, sort, status],
   );
 
   useEffect(() => {
@@ -130,6 +161,34 @@ export function DashboardPage() {
     void loadProjects(controller.signal);
     return () => controller.abort();
   }, [loadProjects]);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([loadOverview(undefined, true), loadProjects(undefined, true)]);
+  }, [loadOverview, loadProjects]);
+
+  // Controlled one-shot automatic sync once the dashboard loads real Vercel projects.
+  useEffect(() => {
+    if (autoSyncedRef.current || dbUnavailable || !overview) return;
+    if (!overview.providersUsed.includes("vercel")) return;
+    autoSyncedRef.current = true;
+    let active = true;
+    (async () => {
+      try {
+        const token = await getAccessToken();
+        if (!token || !active) return;
+        const res = await syncAllDashboardProjects(token, "auto");
+        if (!active) return;
+        if (res.syncedCount > 0 || res.deletedCount > 0) {
+          await refreshAll();
+        }
+      } catch {
+        // Silent auto-sync failure never disrupts the dashboard.
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [dbUnavailable, getAccessToken, overview, refreshAll]);
 
   // Poll gently ONLY while the user has an active in-progress deployment.
   const hasInProgress = (overview?.inProgressDeployments ?? 0) > 0;
@@ -148,12 +207,15 @@ export function DashboardPage() {
 
   if (!user) return null;
 
-  const hasActiveFilters = Boolean(searchInput.trim() || provider || status || sort !== "newest");
+  const hasActiveFilters = Boolean(
+    searchInput.trim() || provider || status || lifecycle !== "active" || sort !== "newest",
+  );
   const clearFilters = () => {
     setSearchInput("");
     setSearch("");
     setProvider("");
     setStatus("");
+    setLifecycle("active");
     setSort("newest");
     setPage(1);
   };
@@ -169,8 +231,83 @@ export function DashboardPage() {
     void loadProjects();
   };
 
+  const handleManualSync = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    setNotice(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const result = await syncAllDashboardProjects(token, "manual");
+      if (result.reconnectRequired) {
+        setNotice({
+          tone: "warn",
+          text: result.note ?? "Reconnect Vercel to refresh deployment statuses.",
+          linkTo: "/dashboard/accounts",
+          linkLabel: "Connected Accounts",
+        });
+      } else if (result.rateLimited) {
+        setNotice({
+          tone: "warn",
+          text: result.note ?? "Vercel rate limit reached. Try again shortly.",
+        });
+      } else if (result.note) {
+        setNotice({ tone: result.deletedCount > 0 ? "warn" : "ok", text: result.note });
+      } else {
+        setNotice({
+          tone: "ok",
+          text: `Synced ${result.syncedCount} Vercel project${result.syncedCount === 1 ? "" : "s"}.`,
+        });
+      }
+      await refreshAll();
+    } catch (err) {
+      if (err instanceof DashboardApiError && err.status === 429) {
+        setNotice({ tone: "warn", text: err.message });
+      } else {
+        setNotice({
+          tone: "bad",
+          text: err instanceof Error ? err.message : "Could not refresh status from Vercel.",
+        });
+      }
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleProjectActionError = (err: unknown): never => {
+    if (err instanceof DashboardApiError) {
+      if (err.reconnectRequired) {
+        setNotice({
+          tone: "warn",
+          text: err.message,
+          linkTo: "/dashboard/accounts",
+          linkLabel: "Reconnect Vercel",
+        });
+      } else if (err.requiresReupload) {
+        setNotice({
+          tone: "warn",
+          text: err.message,
+          linkTo: "/",
+          linkLabel: "Upload project again",
+        });
+      }
+    }
+    throw err;
+  };
+
+  const runProjectAction = async (projectId: string, fn: () => Promise<void>) => {
+    setBusyProjectId(projectId);
+    setNotice(null);
+    try {
+      await fn();
+      await refreshAll();
+    } finally {
+      setBusyProjectId(null);
+    }
+  };
+
   return (
-    <main className="mx-auto flex w-full max-w-[1240px] flex-1 flex-col gap-6 px-5 py-8 sm:px-8">
+    <main className="mx-auto flex w-full max-w-[1280px] flex-1 flex-col gap-6 px-5 py-8 sm:px-8">
       {/* Welcome header */}
       <section className="flex flex-wrap items-center justify-between gap-4 rounded-card border border-line bg-surface-1 p-6 sm:p-7">
         <div className="flex min-w-0 items-center gap-4">
@@ -188,7 +325,17 @@ export function DashboardPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Button onClick={() => void handleManualSync()} disabled={syncing || dbUnavailable}>
+            {syncing && <Spinner />}
+            <span>{syncing ? "Refreshing…" : "Refresh status"}</span>
+          </Button>
+          <Link
+            to="/dashboard/accounts"
+            className="inline-flex h-10 items-center justify-center rounded-full border border-line-strong bg-surface-2 px-4 text-sm font-medium text-text transition-colors hover:border-accent"
+          >
+            Connected Accounts
+          </Link>
           <Link
             to="/"
             className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-accent px-5 text-sm font-medium text-ink transition-colors hover:bg-text"
@@ -199,6 +346,37 @@ export function DashboardPage() {
           <Button onClick={handleLogout}>Logout</Button>
         </div>
       </section>
+
+      {/* Action / sync notification */}
+      {notice && (
+        <div
+          role={notice.tone === "bad" ? "alert" : "status"}
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-row border px-4 py-3 text-sm ${
+            notice.tone === "bad"
+              ? "border-bad-line bg-bad-bg text-bad-text"
+              : notice.tone === "warn"
+                ? "border-warn-line bg-warn-bg text-warn-text"
+                : "border-line-strong bg-surface-2 text-text"
+          }`}
+        >
+          <span>{notice.text}</span>
+          <div className="flex items-center gap-3">
+            {notice.linkTo && notice.linkLabel && (
+              <Link to={notice.linkTo} className="font-medium text-accent underline underline-offset-4">
+                {notice.linkLabel}
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="cursor-pointer text-xs text-muted hover:text-text"
+              aria-label="Dismiss message"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Error / DB not configured banner */}
       {error && (
@@ -212,7 +390,7 @@ export function DashboardPage() {
         >
           <span>
             {dbUnavailable
-              ? `${error} Complete the Phase 2 database setup and restart the server.`
+              ? `${error} Complete the database setup and restart the server.`
               : error}
           </span>
           <Button onClick={handleRetry} className="h-8 px-3 text-xs">
@@ -222,10 +400,10 @@ export function DashboardPage() {
       )}
 
       {/* Real statistics grid */}
-      <section aria-label="Deployment statistics" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        <StatCard label="Total projects" value={overview?.totalProjects} loading={overviewLoading} />
+      <section aria-label="Deployment statistics" className="grid gap-3 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-7">
+        <StatCard label="Active projects" value={overview?.totalProjects} loading={overviewLoading} />
         <StatCard
-          label="Live deployments"
+          label="Live"
           value={overview?.liveDeployments}
           loading={overviewLoading}
           tone="ok"
@@ -241,6 +419,16 @@ export function DashboardPage() {
           value={overview?.failedDeployments}
           loading={overviewLoading}
           tone="bad"
+        />
+        <StatCard
+          label="Archived"
+          value={overview?.archivedProjects}
+          loading={overviewLoading}
+        />
+        <StatCard
+          label="Deleted"
+          value={overview?.deletedProjects}
+          loading={overviewLoading}
         />
         <Card className="p-5">
           <p className="font-mono text-[11px] tracking-[0.1em] text-muted uppercase">
@@ -268,7 +456,7 @@ export function DashboardPage() {
             <div>
               <h2 className="text-lg font-medium tracking-tight text-text">My Projects</h2>
               <p className="mt-0.5 text-xs text-muted">
-                Shows last-known deployment status recorded by OneClick Deploy — not a live uptime check.
+                Shows last-known deployment status synchronized with Vercel — separate from archival state.
               </p>
             </div>
             {projects && (
@@ -279,7 +467,7 @@ export function DashboardPage() {
           </div>
 
           {/* Search, filter, and sorting controls */}
-          <div className="mt-5 grid gap-2.5 sm:grid-cols-2 xl:grid-cols-[1fr_auto_auto_auto_auto]">
+          <div className="mt-5 grid gap-2.5 sm:grid-cols-2 xl:grid-cols-[1fr_auto_auto_auto_auto_auto]">
             <label className="sr-only" htmlFor="project-search">
               Search projects by name
             </label>
@@ -291,6 +479,25 @@ export function DashboardPage() {
               placeholder="Search projects…"
               className="h-10 min-w-0 rounded-row border border-line bg-surface-2 px-3.5 text-sm text-text placeholder:text-dim focus:border-accent"
             />
+
+            <label className="sr-only" htmlFor="lifecycle-filter">
+              Filter active, archived, or deleted projects
+            </label>
+            <select
+              id="lifecycle-filter"
+              value={lifecycle}
+              onChange={(event) => {
+                setLifecycle(event.target.value as ProjectLifecycleFilter);
+                setPage(1);
+              }}
+              className="h-10 rounded-row border border-line bg-surface-2 px-3 text-sm text-text focus:border-accent"
+            >
+              {LIFECYCLE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
 
             <label className="sr-only" htmlFor="provider-filter">
               Filter by hosting provider
@@ -318,7 +525,7 @@ export function DashboardPage() {
               id="status-filter"
               value={status}
               onChange={(event) => {
-                setStatus(event.target.value as NormalizedStatus | "");
+                setStatus(event.target.value as EffectiveStatus | "");
                 setPage(1);
               }}
               className="h-10 rounded-row border border-line bg-surface-2 px-3 text-sm text-text focus:border-accent"
@@ -368,12 +575,22 @@ export function DashboardPage() {
                   <Icon name="cube" size={20} />
                 </span>
                 <p className="mt-4 text-base font-medium text-text">
-                  {hasActiveFilters ? "No projects match your filters." : "No deployments yet."}
+                  {lifecycle === "archived"
+                    ? "No archived projects."
+                    : lifecycle === "deleted"
+                      ? "No deleted projects."
+                      : hasActiveFilters
+                        ? "No projects match your filters."
+                        : "No deployments yet."}
                 </p>
                 <p className="mt-1 max-w-sm text-sm text-muted">
-                  {hasActiveFilters
-                    ? "Try clearing your search or changing the host/status filter."
-                    : "Deploy a project from OneClick Deploy and it will appear here automatically."}
+                  {lifecycle === "archived"
+                    ? "Archived projects appear here and can be restored anytime."
+                    : lifecycle === "deleted"
+                      ? "Projects deleted on Vercel remain here for historical reference."
+                      : hasActiveFilters
+                        ? "Try clearing your search or changing the host/status filter."
+                        : "Deploy a project from OneClick Deploy and it will appear here automatically."}
                 </p>
                 {hasActiveFilters ? (
                   <Button onClick={clearFilters} className="mt-5">
@@ -390,7 +607,20 @@ export function DashboardPage() {
                 )}
               </div>
             ) : (
-              projects.items.map((item) => <ProjectCard key={item.id} project={item} />)
+              projects.items.map((item) => (
+                <ProjectCard
+                  key={item.id}
+                  project={item}
+                  busy={busyProjectId === item.id}
+                  onAction={async (fn) => runProjectAction(item.id, fn)}
+                  onError={handleProjectActionError}
+                  onNotice={setNotice}
+                  getAccessToken={getAccessToken}
+                  onOpenRedeploy={(deploymentId) =>
+                    navigate(`/dashboard/projects/${encodeURIComponent(item.id)}?watch=${encodeURIComponent(deploymentId)}`)
+                  }
+                />
+              ))
             )}
           </div>
 
@@ -441,30 +671,41 @@ export function DashboardPage() {
             </p>
           ) : (
             <ul className="mt-4 space-y-2.5">
-              {overview.recentDeployments.map((item) => (
-                <li key={item.id}>
-                  <Link
-                    to={`/dashboard/projects/${encodeURIComponent(item.projectId)}`}
-                    className="flex flex-col gap-1.5 rounded-row border border-line bg-surface-2 px-3.5 py-2.5 transition-colors hover:border-line-strong"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-medium text-text">
-                        {item.projectName}
-                      </span>
-                      <StatusBadge status={item.status} />
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <ProviderBadge provider={item.provider} />
-                      <span className="font-mono text-[11px] text-muted">
-                        {formatTimestamp(item.createdAt)}
-                      </span>
-                    </div>
-                    {item.errorSummary && (
-                      <p className="truncate text-xs text-bad-text">{item.errorSummary}</p>
-                    )}
-                  </Link>
-                </li>
-              ))}
+              {overview.recentDeployments.map((item) => {
+                const isDeleted = item.effectiveStatus === "deleted";
+                const hist = historicalOutcomeLabel(item.historicalOutcome, "short");
+                return (
+                  <li key={item.id}>
+                    <Link
+                      to={`/dashboard/projects/${encodeURIComponent(item.projectId)}`}
+                      className="flex flex-col gap-1.5 rounded-row border border-line bg-surface-2 px-3.5 py-2.5 transition-colors hover:border-line-strong"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-sm font-medium text-text">
+                          {item.projectName}
+                        </span>
+                        <StatusBadge
+                          status={item.effectiveStatus}
+                          label={isDeleted ? "Deleted" : undefined}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <ProviderBadge provider={item.provider} />
+                        <span className="font-mono text-[11px] text-muted">
+                          {formatTimestamp(item.createdAt)}
+                        </span>
+                      </div>
+                      {isDeleted ? (
+                        <p className="truncate text-xs text-muted">
+                          {[deletionOriginLabel(item.deletionOrigin), hist].filter(Boolean).join(" · ")}
+                        </p>
+                      ) : item.errorSummary ? (
+                        <p className="truncate text-xs text-bad-text">{item.errorSummary}</p>
+                      ) : null}
+                    </Link>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </Card>
@@ -507,10 +748,46 @@ function StatCard({
   );
 }
 
-function ProjectCard({ project }: { project: ProjectListItem }) {
+function ProjectCard({
+  project,
+  busy,
+  onAction,
+  onError,
+  onNotice,
+  getAccessToken,
+  onOpenRedeploy,
+}: {
+  project: ProjectListItem;
+  busy: boolean;
+  onAction: (fn: () => Promise<void>) => Promise<void>;
+  onError: (err: unknown) => never;
+  onNotice: (notice: NoticeBanner | null) => void;
+  getAccessToken: () => Promise<string | null>;
+  onOpenRedeploy: (deploymentId: string) => void;
+}) {
   const components = [project.components.frontend, project.components.backend].filter(
     (c): c is ComponentDeploymentRecord => c !== null,
   );
+  const hasVercel = project.providers.includes("vercel");
+  const hasRender = project.providers.includes("render");
+  const isArchived = Boolean(project.archivedAt);
+  const isFullyDeleted = project.isDeleted || project.effectiveStatus === "deleted";
+  const isVercelDeleted = isFullyDeleted || project.providerState === "deleted";
+  const survivingFrontendUrl =
+    project.components.frontend && project.components.frontend.effectiveStatus !== "deleted" && !project.components.frontend.providerDeletedAt
+      ? safeExternalUrl(project.components.frontend.liveUrl)
+      : null;
+  const survivingBackendUrl =
+    project.components.backend && project.components.backend.effectiveStatus !== "deleted" && !project.components.backend.providerDeletedAt
+      ? safeExternalUrl(project.components.backend.liveUrl)
+      : null;
+  const primaryLiveUrl = survivingFrontendUrl ?? survivingBackendUrl;
+
+  const requireToken = async () => {
+    const token = await getAccessToken();
+    if (!token) throw new Error("Please sign in again.");
+    return token;
+  };
 
   return (
     <article className="rounded-row border border-line bg-surface-2 p-4 transition-colors hover:border-line-strong">
@@ -521,11 +798,19 @@ function ProjectCard({ project }: { project: ProjectListItem }) {
             <span className="rounded-full border border-line bg-surface-1 px-2 py-0.5 font-mono text-[11px] text-muted">
               {projectTypeLabel(project.projectType)}
             </span>
+            {isArchived && <Chip tone="warn">Archived</Chip>}
+            {project.isPartiallyDeleted && <Chip tone="bad">Vercel deleted</Chip>}
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted">
             {project.framework && <span>{project.framework}</span>}
             {project.framework && <span aria-hidden="true">·</span>}
             <span className="font-mono">{formatTimestamp(project.latestDeploymentAt ?? project.updatedAt)}</span>
+            {project.lastSyncedAt && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono text-dim">Synced {formatTimestamp(project.lastSyncedAt)}</span>
+              </>
+            )}
           </div>
         </div>
 
@@ -533,7 +818,94 @@ function ProjectCard({ project }: { project: ProjectListItem }) {
           {project.providers.map((p) => (
             <ProviderBadge key={p} provider={p} />
           ))}
-          <StatusBadge status={project.overallStatus} />
+          <StatusBadge
+            status={project.effectiveStatus}
+            label={isFullyDeleted ? deletionOriginLabel(project.deletionOrigin) : undefined}
+          />
+          <ProjectActionsMenu
+            projectId={project.id}
+            projectName={project.name}
+            liveUrl={primaryLiveUrl}
+            hasVercel={hasVercel}
+            hasRender={hasRender}
+            isArchived={isArchived}
+            isDeletedOnProvider={isVercelDeleted}
+            busy={busy}
+            callbacks={{
+              onRedeploy: async () => {
+                try {
+                  const token = await requireToken();
+                  await onAction(async () => {
+                    const res = await redeployVercelProject(token, project.id, {
+                      idempotencyKey: crypto.randomUUID(),
+                    });
+                    onNotice({
+                      tone: "ok",
+                      text: `Redeployment started for "${project.name}". Opening live progress…`,
+                    });
+                    onOpenRedeploy(res.deploymentId);
+                  });
+                } catch (err) {
+                  onError(err);
+                }
+              },
+              onRename: async (newName) => {
+                const token = await requireToken();
+                await onAction(async () => {
+                  await renameDashboardProject(token, project.id, newName);
+                  onNotice({ tone: "ok", text: `Renamed project to "${newName}".` });
+                });
+              },
+              onArchive: async () => {
+                const token = await requireToken();
+                await onAction(async () => {
+                  await archiveDashboardProject(token, project.id);
+                  onNotice({
+                    tone: "ok",
+                    text: `Archived "${project.name}". Its hosted website remains untouched.`,
+                  });
+                });
+              },
+              onRestore: async () => {
+                const token = await requireToken();
+                await onAction(async () => {
+                  await restoreDashboardProject(token, project.id);
+                  onNotice({ tone: "ok", text: `Restored "${project.name}" to your active dashboard.` });
+                });
+              },
+              onDeleteVercel: async (confirmName) => {
+                try {
+                  const token = await requireToken();
+                  await onAction(async () => {
+                    const res = await deleteHostedVercelProject(token, project.id, confirmName);
+                    onNotice({ tone: "ok", text: res.message });
+                  });
+                } catch (err) {
+                  onError(err);
+                }
+              },
+              onSync: hasVercel
+                ? async () => {
+                    const token = await requireToken();
+                    await onAction(async () => {
+                      const res = await syncDashboardProject(token, project.id);
+                      onNotice({
+                        tone:
+                          res.outcome === "synced"
+                            ? "ok"
+                            : res.outcome === "deleted" || res.outcome === "reconnect_required" || res.outcome === "rate_limited"
+                              ? "warn"
+                              : "bad",
+                        text: res.note ?? `Synced "${project.name}" with Vercel.`,
+                        ...(res.outcome === "reconnect_required"
+                          ? { linkTo: "/dashboard/accounts", linkLabel: "Connected Accounts" }
+                          : {}),
+                      });
+                    });
+                  }
+                : undefined,
+            }}
+          />
         </div>
       </div>
 
@@ -541,7 +913,15 @@ function ProjectCard({ project }: { project: ProjectListItem }) {
       {components.length > 0 && (
         <div className="mt-4 space-y-2 border-t border-line pt-3">
           {components.map((component) => {
-            const url = safeExternalUrl(component.liveUrl);
+            const compEffective = component.effectiveStatus ?? component.status;
+            const isCompDeleted =
+              compEffective === "deleted" ||
+              Boolean(component.providerDeletedAt) ||
+              (component.provider === "vercel" && project.providerState === "deleted");
+            const url = isCompDeleted ? null : safeExternalUrl(component.liveUrl);
+            const hist = isCompDeleted
+              ? historicalOutcomeLabel(component.historicalOutcome, "short")
+              : null;
             return (
               <div
                 key={component.id}
@@ -552,7 +932,10 @@ function ProjectCard({ project }: { project: ProjectListItem }) {
                     {component.componentType}
                   </span>
                   <ProviderBadge provider={component.provider} />
-                  <StatusBadge status={component.status} />
+                  <StatusBadge
+                    status={isCompDeleted ? "deleted" : compEffective}
+                    label={isCompDeleted ? "Unavailable" : undefined}
+                  />
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -577,6 +960,12 @@ function ProjectCard({ project }: { project: ProjectListItem }) {
                         <Icon name="arrowUpRight" size={12} />
                       </a>
                     </>
+                  ) : isCompDeleted ? (
+                    <span className="text-xs text-muted">
+                      {[hist, deletionOriginLabel(component.deletionOrigin ?? project.deletionOrigin)]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
                   ) : component.errorSummary ? (
                     <span className="max-w-[260px] truncate text-xs text-bad-text">
                       {component.errorSummary}
@@ -591,7 +980,22 @@ function ProjectCard({ project }: { project: ProjectListItem }) {
         </div>
       )}
 
-      <div className="mt-4 flex justify-end border-t border-line pt-3">
+      <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
+        {isArchived && (
+          <Button
+            onClick={() =>
+              void onAction(async () => {
+                const token = await requireToken();
+                await restoreDashboardProject(token, project.id);
+                onNotice({ tone: "ok", text: `Restored "${project.name}".` });
+              })
+            }
+            disabled={busy}
+            className="h-8 px-3.5 text-xs"
+          >
+            Restore
+          </Button>
+        )}
         <Link
           to={`/dashboard/projects/${encodeURIComponent(project.id)}`}
           className="inline-flex h-8 items-center gap-1.5 rounded-full border border-line-strong bg-surface-1 px-3.5 text-xs font-medium text-text transition-colors hover:border-accent"

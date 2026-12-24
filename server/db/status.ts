@@ -11,9 +11,108 @@ export const NORMALIZED_STATUSES = [
 ] as const;
 
 export type NormalizedStatus = (typeof NORMALIZED_STATUSES)[number];
+export type EffectiveStatus = NormalizedStatus | "deleted";
+export type DeletionOrigin = "oneclick" | "external" | "unknown";
+export type HistoricalOutcome =
+  | "previously_live"
+  | "previously_failed"
+  | "previously_cancelled"
+  | "unfinished";
 export type Provider = "vercel" | "render";
 export type ComponentType = "frontend" | "backend";
 export type DashboardProjectType = "frontend" | "backend" | "fullstack";
+
+export function isComponentDeleted(
+  component: { provider: Provider; providerDeletedAt?: string | null },
+  project?: { providerState?: string | null },
+): boolean {
+  if (Boolean(component.providerDeletedAt)) return true;
+  // Project-level Vercel deletion never marks a surviving Render backend deleted.
+  return component.provider === "vercel" && project?.providerState === "deleted";
+}
+
+export function getHistoricalOutcome(status: NormalizedStatus): HistoricalOutcome {
+  if (status === "live") return "previously_live";
+  if (status === "failed") return "previously_failed";
+  if (status === "cancelled") return "previously_cancelled";
+  return "unfinished";
+}
+
+export function getEffectiveComponentStatus(
+  component: { provider: Provider; status: NormalizedStatus; providerDeletedAt?: string | null },
+  project?: { providerState?: string | null },
+): EffectiveStatus {
+  if (isComponentDeleted(component, project)) return "deleted";
+  return component.status;
+}
+
+export function isProjectFullyDeleted(
+  project: { providerState?: string | null },
+  latestComponents: Array<{ provider: Provider; providerDeletedAt?: string | null }>,
+): boolean {
+  if (latestComponents.length === 0) return project.providerState === "deleted";
+  return latestComponents.every((component) => isComponentDeleted(component, project));
+}
+
+export function isProjectPartiallyDeleted(
+  project: { providerState?: string | null },
+  latestComponents: Array<{ provider: Provider; providerDeletedAt?: string | null }>,
+): boolean {
+  if (latestComponents.length < 2) return false;
+  const deletedCount = latestComponents.filter((c) => isComponentDeleted(c, project)).length;
+  return deletedCount > 0 && deletedCount < latestComponents.length;
+}
+
+/**
+ * Computes effective project status from its provider availability and latest
+ * components. Provider deletion takes precedence over historical "live" for
+ * deleted components, while surviving components (e.g. a Render backend after
+ * a Vercel frontend is deleted) keep their real status.
+ */
+export function aggregateEffectiveProjectStatus(
+  project: { providerState?: string | null },
+  latestComponents: Array<{ provider: Provider; status: NormalizedStatus; providerDeletedAt?: string | null }>,
+): EffectiveStatus {
+  if (isProjectFullyDeleted(project, latestComponents)) return "deleted";
+  const surviving = latestComponents.filter((c) => !isComponentDeleted(c, project));
+  return aggregateProjectStatus(surviving);
+}
+
+/**
+ * Determines whether a Vercel deletion was initiated through OneClick Deploy or
+ * detected externally, based solely on sanitized audit records. Returns
+ * "unknown" when no reliable audit entry exists.
+ */
+export function inferDeletionOrigin(
+  operations: Array<{ operation: string; status: string; detail?: string | null; createdAt?: string }>,
+): DeletionOrigin {
+  const sorted = [...operations].sort(
+    (a, b) => (b.createdAt ? Date.parse(b.createdAt) : 0) - (a.createdAt ? Date.parse(a.createdAt) : 0),
+  );
+  for (const op of sorted) {
+    if (op.status !== "succeeded") continue;
+    const detail = (op.detail ?? "").toLowerCase();
+    if (op.operation === "delete_provider") {
+      if (
+        detail.includes("already absent") ||
+        detail.includes("already deleted") ||
+        detail.includes("before deletion")
+      ) {
+        return "external";
+      }
+      return "oneclick";
+    }
+    if (
+      op.operation === "sync" &&
+      (detail.includes("removed on vercel") ||
+        detail.includes("deleted on vercel") ||
+        detail.includes("no longer present"))
+    ) {
+      return "external";
+    }
+  }
+  return "unknown";
+}
 
 export const TERMINAL_STATUSES: ReadonlySet<NormalizedStatus> = new Set([
   "live",
@@ -164,13 +263,13 @@ export function sanitizeSensitiveText(
   let text = redactSecrets(raw);
 
   // Strip basic-auth credentials embedded inside URLs.
-  text = text.replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[redacted]@");
+  text = text.replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[REDACTED]@");
 
   // Strip Bearer tokens and common secret query parameters.
-  text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]");
+  text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]");
   text = text.replace(
-    /([?&](?:token|access_token|api_?key|key|secret|password|auth)=)[^&\s]+/gi,
-    "$1[redacted]",
+    /([?&](?:token|access_token|refresh_token|api_?key|key|secret|password|auth)=)[^&\s]+/gi,
+    "$1[REDACTED]",
   );
 
   // Mask user-supplied env var values (longest first to avoid partial leaks).
@@ -178,7 +277,7 @@ export function sanitizeSensitiveText(
     .filter((value) => typeof value === "string" && value.trim().length >= 4)
     .sort((a, b) => b.length - a.length);
   for (const secret of secrets) {
-    text = text.split(secret).join("[redacted]");
+    text = text.split(secret).join("[REDACTED]");
   }
 
   return text.replace(/\s+/g, " ").trim().slice(0, maxLength);

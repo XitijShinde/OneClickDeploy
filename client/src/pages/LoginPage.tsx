@@ -1,13 +1,13 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { OtpInput } from "../components/OtpInput";
 import { Button, Card, Chip, Icon, Spinner } from "../components/ui";
 import { useAuth } from "../lib/auth";
+import { canRequestOtp, nextOtpCooldown, tickCooldown } from "../lib/authErrors";
 import { getPendingDeployProject } from "../lib/pendingDeploy";
 import { safeRedirectPath } from "../lib/redirect";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-const RESEND_COOLDOWN_SEC = 60;
 
 function GoogleMark() {
   return (
@@ -50,11 +50,13 @@ export function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [cooldown, setCooldown] = useState(0);
+  const sendInFlightRef = useRef(false);
+  const verifyInFlightRef = useRef(false);
 
   useEffect(() => {
     if (cooldown <= 0) return;
     const timer = window.setInterval(() => {
-      setCooldown((current) => (current <= 1 ? 0 : current - 1));
+      setCooldown((current) => tickCooldown(current));
     }, 1000);
     return () => window.clearInterval(timer);
   }, [cooldown]);
@@ -76,6 +78,7 @@ export function LoginPage() {
 
   const handleSendOtp = async (event: FormEvent) => {
     event.preventDefault();
+    if (!canRequestOtp(sendInFlightRef.current, cooldown)) return;
     setError(null);
     setNotice(null);
 
@@ -85,39 +88,54 @@ export function LoginPage() {
       return;
     }
 
+    sendInFlightRef.current = true;
     setEmailBusy(true);
-    const result = await sendEmailOtp(normalized);
-    setEmailBusy(false);
-    if (result.error) {
-      setError(result.error);
-      return;
-    }
+    try {
+      const result = await sendEmailOtp(normalized);
+      const nextWait = nextOtpCooldown(result);
+      if (result.error) {
+        setError(result.error);
+        if (nextWait !== null) setCooldown(nextWait);
+        return;
+      }
 
-    setEmail(normalized);
-    setOtp("");
-    setStep("otp");
-    setCooldown(RESEND_COOLDOWN_SEC);
-    setNotice(`We sent a 6-digit verification code to ${normalized}.`);
+      setEmail(normalized);
+      setOtp("");
+      setStep("otp");
+      setCooldown(nextWait ?? 0);
+      setNotice(`We sent a 6-digit verification code to ${normalized}.`);
+    } finally {
+      sendInFlightRef.current = false;
+      setEmailBusy(false);
+    }
   };
 
   const handleResend = async () => {
-    if (cooldown > 0 || emailBusy) return;
+    if (emailBusy || !canRequestOtp(sendInFlightRef.current, cooldown)) return;
     setError(null);
     setNotice(null);
+    sendInFlightRef.current = true;
     setEmailBusy(true);
-    const result = await sendEmailOtp(email);
-    setEmailBusy(false);
-    if (result.error) {
-      setError(result.error);
-      return;
+    try {
+      const result = await sendEmailOtp(email);
+      const nextWait = nextOtpCooldown(result);
+      if (result.error) {
+        setError(result.error);
+        if (nextWait !== null) setCooldown(nextWait);
+        return;
+      }
+      setOtp("");
+      setCooldown(nextWait ?? 0);
+      setNotice(`A new 6-digit verification code was sent to ${email}.`);
+    } finally {
+      sendInFlightRef.current = false;
+      setEmailBusy(false);
     }
-    setOtp("");
-    setCooldown(RESEND_COOLDOWN_SEC);
-    setNotice(`A new 6-digit verification code was sent to ${email}.`);
   };
 
   const handleVerifyOtp = async (event: FormEvent) => {
     event.preventDefault();
+    if (verifyInFlightRef.current) return;
     setError(null);
     setNotice(null);
 
@@ -126,15 +144,21 @@ export function LoginPage() {
       return;
     }
 
+    verifyInFlightRef.current = true;
     setVerifyBusy(true);
-    const result = await verifyEmailOtp(email, otp);
-    setVerifyBusy(false);
-    if (result.error) {
-      setError(result.error);
-      return;
-    }
+    try {
+      const result = await verifyEmailOtp(email, otp);
+      if (result.error) {
+        setError(result.error);
+        if (result.retryAfterSec) setCooldown(result.retryAfterSec);
+        return;
+      }
 
-    navigate(nextPath, { replace: true });
+      navigate(nextPath, { replace: true });
+    } finally {
+      verifyInFlightRef.current = false;
+      setVerifyBusy(false);
+    }
   };
 
   return (
@@ -227,7 +251,7 @@ export function LoginPage() {
                 type="submit"
                 look="primary"
                 size="lg"
-                disabled={emailBusy || googleBusy || !configured}
+                disabled={emailBusy || googleBusy || cooldown > 0 || !configured}
                 className="w-full"
               >
                 {emailBusy ? (
@@ -235,6 +259,8 @@ export function LoginPage() {
                     <Spinner />
                     <span>Sending code…</span>
                   </>
+                ) : cooldown > 0 ? (
+                  <span>Wait {cooldown}s to send again</span>
                 ) : (
                   <>
                     <span>Send 6-digit code</span>

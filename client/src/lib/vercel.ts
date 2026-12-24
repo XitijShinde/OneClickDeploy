@@ -9,6 +9,8 @@ export type VercelConnection = {
   serverToken?: boolean; // Using the server's own account, so nothing to disconnect.
   canConnect?: boolean; // False when the server has no Vercel integration set up.
   allowPastedToken?: boolean;
+  status?: "connected" | "disconnected" | "expired" | "invalid";
+  error?: string;
 };
 
 export function useVercel(
@@ -72,20 +74,30 @@ export function useVercel(
 
   const disconnect = useCallback(async () => {
     setError(null);
+    const token = getAccessToken ? await getAccessToken() : null;
     await fetch("/api/integrations/vercel/disconnect", {
       method: "POST",
       credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ revokeAtProvider: false }),
     }).catch(() => {});
     await refresh();
-  }, [refresh]);
+  }, [getAccessToken, refresh]);
 
   const savePastedToken = useCallback(
     async (token: string): Promise<string | null> => {
       setError(null);
       try {
+        const accessToken = getAccessToken ? await getAccessToken() : null;
         const response = await fetch("/api/integrations/vercel/token", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          },
           credentials: "same-origin",
           body: JSON.stringify({ token }),
         });
@@ -99,7 +111,7 @@ export function useVercel(
         return "Could not reach the server to save your token.";
       }
     },
-    [refresh],
+    [getAccessToken, refresh],
   );
 
   return {
