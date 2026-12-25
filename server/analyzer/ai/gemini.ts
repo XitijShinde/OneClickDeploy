@@ -25,6 +25,18 @@ export type GeminiResponse = {
   usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
 };
 
+// Google answers 503 when the model is briefly overloaded. That costs nothing
+// and usually passes in a moment, so it is worth asking once more.
+const BUSY_WAIT_MS = 1_500;
+
+export async function fetchWhenFree(url: string, init: RequestInit, waitMs = BUSY_WAIT_MS): Promise<Response> {
+  const response = await fetch(url, init);
+  if (response.status !== 503) return response;
+  await response.body?.cancel().catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  return fetch(url, init);
+}
+
 // Injected, so tests never reach the network.
 export type GenerateContent = (model: string, body: Record<string, unknown>) => Promise<GeminiResponse>;
 
@@ -33,7 +45,7 @@ export function defaultGenerateContent(): GenerateContent | null {
   if (!key) return null;
 
   return async (model, body) => {
-    const response = await fetch(`${API_BASE}/${encodeURIComponent(model)}:generateContent`, {
+    const response = await fetchWhenFree(`${API_BASE}/${encodeURIComponent(model)}:generateContent`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": key },
       body: JSON.stringify(body),
@@ -63,7 +75,7 @@ export function defaultStreamGenerateContent(): StreamGenerateContent | null {
   if (!key) return null;
 
   return async (model, body, onChunk, signal) => {
-    const response = await fetch(`${API_BASE}/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
+    const response = await fetchWhenFree(`${API_BASE}/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": key },
       body: JSON.stringify(body),

@@ -40,12 +40,9 @@ export function UploadScreen({ error, onFile, hideHeader = false, updating, onSt
         </header>
       )}
 
-      <main className="mx-auto grid w-full max-w-[1200px] flex-1 items-center gap-14 px-8 py-6 lg:grid-cols-[1fr_1fr]">
+      <main className="mx-auto grid w-full max-w-[1200px] flex-1 grid-cols-1 items-center gap-14 px-5 py-6 sm:px-8 lg:grid-cols-[1fr_1fr]">
         <div>
-          <span className="inline-block rounded-full border border-line px-3 py-1 font-mono text-[11px] tracking-[0.12em] text-muted">
-            FINAL-YEAR PROJECT · BETA
-          </span>
-          <h1 className="mt-6 text-5xl leading-[1.02] font-medium tracking-[-0.03em] lg:text-[64px]">
+          <h1 className="text-5xl leading-[1.02] font-medium tracking-[-0.03em] lg:text-[64px]">
             Your project,
             <br />
             <em className="pr-1 font-serif font-normal text-accent">live</em> in
@@ -71,25 +68,6 @@ export function UploadScreen({ error, onFile, hideHeader = false, updating, onSt
               <Chip tone="bad">{error ?? sampleError}</Chip>
             </p>
           )}
-
-          <div className="mt-4 flex items-center gap-3">
-            <span className="text-sm text-muted">or</span>
-            <div className="flex h-12 flex-1 items-center gap-3 rounded-full border border-line bg-surface-1 pr-1.5 pl-4">
-              <Icon name="link" className="text-dim" />
-              <input
-                disabled
-                aria-label="GitHub link (coming soon)"
-                placeholder="Paste a GitHub link"
-                className="min-w-0 flex-1 bg-transparent text-sm text-muted placeholder:text-dim disabled:cursor-not-allowed"
-              />
-              <Button
-                disabled
-                title="Importing from GitHub isn't built yet. Upload a zip instead."
-              >
-                Coming soon
-              </Button>
-            </div>
-          </div>
 
           <ul className="mt-5 flex flex-wrap gap-x-6 gap-y-2 text-sm text-muted">
             <li className="flex items-center gap-2">

@@ -1,3 +1,5 @@
+import { enrichPlan } from "./enrich.js";
+import { fetchWhenFree } from "./gemini.js";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -173,5 +175,31 @@ describe("newer Gemini models", () => {
     fetchSpy.mockRestore();
     if (savedKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = savedKey;
+  });
+});
+
+describe("when the free AI misbehaves", () => {
+  it("keeps the explanations when a finding has a blank line or file", async () => {
+    const finding = { checkId: "spa-refresh-404", severity: "warning", title: "t", fix: "f" };
+    const plan = { services: [], readiness: { findings: [finding] } } as never;
+    const answer = { findings: [{ checkId: "spa-refresh-404", file: "", line: 0, plainExplanation: "Refreshing shows a 404." }], hostingReasons: [] };
+    const provider = { startChat: () => ({ ask: async () => ({ toolCall: { name: "submit_enrichment", input: answer }, inputTokens: 1, outputTokens: 1 }) }) } as never;
+    const result = await enrichPlan(plan, provider);
+    expect(result.problems).toEqual([]);
+    expect(result.plan.readiness?.findings[0]).toEqual({ ...finding, plainExplanation: "Refreshing shows a 404." });
+  });
+
+  it("asks once more when Google is busy, but never after another error", async () => {
+    const statuses = [503, 200, 503, 503, 429];
+    const fetchMock = vi.fn(async () => new Response("{}", { status: statuses.shift() }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      expect((await fetchWhenFree("https://x", {}, 0)).status).toBe(200);
+      expect((await fetchWhenFree("https://x", {}, 0)).status).toBe(503);
+      expect((await fetchWhenFree("https://x", {}, 0)).status).toBe(429);
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

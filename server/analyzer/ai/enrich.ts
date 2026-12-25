@@ -122,6 +122,19 @@ export function mergeEnrichment(plan: Plan, enrichment: AiEnrichment): Plan {
   };
 }
 
+// For a finding with no file or line, the AI tends to send "" or 0 instead of
+// leaving it out. Dropping those keeps one blank from spoiling every answer.
+function withoutBlanks(input: unknown): unknown {
+  const answer = input as { findings?: unknown } | null | undefined;
+  if (!Array.isArray(answer?.findings)) return input;
+  const findings = answer.findings.map((finding) =>
+    finding && typeof finding === "object"
+      ? Object.fromEntries(Object.entries(finding).filter(([key, value]) => !(key === "line" && value === 0) && !(key === "file" && value === "")))
+      : finding,
+  );
+  return { ...answer, findings };
+}
+
 export async function enrichPlan(plan: Plan, provider: AiProvider): Promise<EnrichResult> {
   const result: EnrichResult = { plan, calls: 0, inputTokens: 0, outputTokens: 0, problems: [] };
 
@@ -136,7 +149,7 @@ export async function enrichPlan(plan: Plan, provider: AiProvider): Promise<Enri
   result.inputTokens = reply.inputTokens;
   result.outputTokens = reply.outputTokens;
 
-  const parsed = AiEnrichmentSchema.safeParse(reply.toolCall?.input);
+  const parsed = AiEnrichmentSchema.safeParse(withoutBlanks(reply.toolCall?.input));
   if (!parsed.success) {
     result.problems.push("The AI's extra explanations didn't match the expected format.");
     return result;
