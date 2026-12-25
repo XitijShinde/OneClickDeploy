@@ -40,7 +40,7 @@ export function UploadScreen({ error, onFile, hideHeader = false, updating, onSt
         </header>
       )}
 
-      <main className="mx-auto grid w-full max-w-[1200px] flex-1 items-center gap-14 px-8 py-6 lg:grid-cols-[1fr_1fr]">
+      <main className="mx-auto grid w-full max-w-[1200px] flex-1 grid-cols-1 items-center gap-14 px-5 py-6 sm:px-8 lg:grid-cols-[1fr_1fr]">
         <div>
           <span className="inline-block rounded-full border border-line px-3 py-1 font-mono text-[11px] tracking-[0.12em] text-muted">
             FINAL-YEAR PROJECT · BETA
@@ -73,8 +73,8 @@ export function UploadScreen({ error, onFile, hideHeader = false, updating, onSt
           )}
 
           <div className="mt-4 flex items-center gap-3">
-            <span className="text-sm text-muted">or</span>
-            <div className="flex h-12 flex-1 items-center gap-3 rounded-full border border-line bg-surface-1 pr-1.5 pl-4">
+            <span className="shrink-0 text-sm text-muted">or</span>
+            <div className="flex h-12 min-w-0 flex-1 items-center gap-3 rounded-full border border-line bg-surface-1 pr-1.5 pl-4">
               <Icon name="link" className="text-dim" />
               <input
                 disabled
