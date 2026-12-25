@@ -3,6 +3,7 @@ import path from "node:path";
 import express, { Router, type Request } from "express";
 import type { DeployEvent, Deployment, Plan } from "../../shared/plan.js";
 import { createRequireAuth, type AuthMiddlewareOptions } from "../auth/middleware.js";
+import { deletionCoordinator, type UserDeletionCoordinator } from "../auth/deletionLock.js";
 import { analyzeProject } from "../analyzer/analyze.js";
 import {
   createSupabaseHostingAccountsRepository,
@@ -46,6 +47,7 @@ export type DeployRouterOptions = {
   auth?: AuthMiddlewareOptions;
   dashboardRepo?: DashboardRepository;
   hostingRepo?: HostingAccountsRepository;
+  coordinator?: UserDeletionCoordinator;
 };
 
 function sanitizeEvent(event: DeployEvent): DeployEvent {
@@ -132,6 +134,7 @@ export function createDeployRouter(
   const limiter = createDeployRateLimiter(options.rateLimit);
   const dashboardRepo = options.dashboardRepo ?? createSupabaseDashboardRepository();
   const hostingRepo = options.hostingRepo ?? createSupabaseHostingAccountsRepository();
+  const coordinator = options.coordinator ?? deletionCoordinator;
 
   router.post("/projects/:id/deploy", requireAuth, express.json({ limit: "64kb" }), limiter, async (req, res) => {
     const id = String(req.params.id);
@@ -142,121 +145,138 @@ export function createDeployRouter(
     }
 
     const userId = req.authUser!.id;
-    const meta: ProjectMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-    if (meta.ownerUserId && meta.ownerUserId !== userId) {
-      res.status(403).json({ error: "You do not have permission to deploy this project." });
-      return;
-    }
-    if (!meta.ownerUserId && req.session && !req.session.uploadedProjectIds?.includes(id)) {
-      res.status(403).json({ error: "We couldn't verify that you uploaded this project. Please upload the zip again." });
-      return;
-    }
-
-    const projectDir = path.join(projectsDir, id, "src");
-
-    // The plan is worked out here, never taken from the request, because it
-    // decides which commands run.
-    const plan = await analyzeProject({
-      projectDir,
-      projectName: meta.name,
-      withheldSecretFiles: meta.withheldSecretFiles,
-    });
-
-    if (!plan.supported) {
-      res.status(400).json({ error: "We can't deploy every part of this project yet, so Deploy is turned off." });
-      return;
-    }
-    if (plan.readiness?.verdict === "not_ready") {
-      res.status(400).json({ error: "Fix the blockers listed in the readiness card first, then deploy." });
+    const releaseUserOp = coordinator.tryBeginUserOperation(userId);
+    if (!releaseUserOp) {
+      res.status(409).json({
+        error: "Account deletion is currently in progress.",
+        code: "account_deletion_in_progress",
+      });
       return;
     }
 
-    const envVars = readEnvVars(req, plan.requiredEnvVars);
-    if (!envVars) {
-      res.status(400).json({ error: "Those settings aren't ones this project asked for." });
-      return;
-    }
-
-    let vercel: VercelAuth | null = null;
-    if (frontendsOf(plan).length > 0) {
-      const config = (options.getIntegrationConfig ?? readIntegrationConfigFromEnv)();
-      const found = await resolveVercelAuthForUser(
-        req,
-        userId,
-        options.tokenStore,
-        hostingRepo,
-        config,
-      );
-      vercel = found.auth;
-      // A backend can still deploy alone; a website with no account can't.
-      if (!vercel && (found.error || backendsOf(plan).length === 0)) {
-        res.status(found.status === "invalid" ? 403 : 401).json({
-          error: found.error ?? "Connect your Vercel account before deploying.",
-        });
+    let handedOff = false;
+    try {
+      const meta: ProjectMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      if (meta.ownerUserId && meta.ownerUserId !== userId) {
+        res.status(403).json({ error: "You do not have permission to deploy this project." });
+        return;
+      }
+      if (!meta.ownerUserId && req.session && !req.session.uploadedProjectIds?.includes(id)) {
+        res.status(403).json({ error: "We couldn't verify that you uploaded this project. Please upload the zip again." });
         return;
       }
 
-      if (req.session?.vercel && !req.session.vercelOwnerUserId && !hostingRepo.isConfigured()) {
-        req.session.vercelOwnerUserId = userId;
-        await new Promise<void>((resolve) => req.session.save(() => resolve()));
+      const projectDir = path.join(projectsDir, id, "src");
+
+      // The plan is worked out here, never taken from the request, because it
+      // decides which commands run.
+      const plan = await analyzeProject({
+        projectDir,
+        projectName: meta.name,
+        withheldSecretFiles: meta.withheldSecretFiles,
+      });
+
+      if (!plan.supported) {
+        res.status(400).json({ error: "We can't deploy every part of this project yet, so Deploy is turned off." });
+        return;
       }
-    }
+      if (plan.readiness?.verdict === "not_ready") {
+        res.status(400).json({ error: "Fix the blockers listed in the readiness card first, then deploy." });
+        return;
+      }
 
-    if (!meta.ownerUserId) {
-      meta.ownerUserId = userId;
-      fs.writeFileSync(metaPath, JSON.stringify(meta));
-    }
+      const envVars = readEnvVars(req, plan.requiredEnvVars);
+      if (!envVars) {
+        res.status(400).json({ error: "Those settings aren't ones this project asked for." });
+        return;
+      }
 
-    const record = store.create(id, meta.name, userId);
-
-    // Build initial dashboard component rows (Vercel and/or Render) for this deploy.
-    const components: CreateDeploymentComponentInput[] = [
-      ...backendsOf(plan).map(() => ({ provider: "render" as const, componentType: "backend" as const, status: "queued" as const })),
-      ...(frontendsOf(plan).length > 0 && vercel
-        ? [{ provider: "vercel" as const, componentType: "frontend" as const, status: "queued" as const }]
-        : []),
-    ];
-
-    let initialHistorySaved = false;
-    let initialWarning: string | undefined;
-    if (!dashboardRepo.isConfigured()) {
-      initialWarning = DB_NOT_CONFIGURED_WARNING;
-    } else if (components.length > 0) {
-      try {
-        const project = await dashboardRepo.upsertProject({
+      let vercel: VercelAuth | null = null;
+      if (frontendsOf(plan).length > 0) {
+        const config = (options.getIntegrationConfig ?? readIntegrationConfigFromEnv)();
+        const found = await resolveVercelAuthForUser(
+          req,
           userId,
-          appProjectId: id,
-          name: meta.name,
-          framework: inferFramework(plan),
-          projectType: inferProjectType(plan.services),
-        });
-        await dashboardRepo.createDeploymentRows(userId, project.id, record.id, components);
-        initialHistorySaved = true;
-      } catch {
-        console.error("Dashboard persistence failed while starting deployment.");
-        initialWarning = DB_WRITE_FAILED_WARNING;
+          options.tokenStore,
+          hostingRepo,
+          config,
+        );
+        vercel = found.auth;
+        // A backend can still deploy alone; a website with no account can't.
+        if (!vercel && (found.error || backendsOf(plan).length === 0)) {
+          res.status(found.status === "invalid" ? 403 : 401).json({
+            error: found.error ?? "Connect your Vercel account before deploying.",
+          });
+          return;
+        }
+
+        if (req.session?.vercel && !req.session.vercelOwnerUserId && !hostingRepo.isConfigured()) {
+          req.session.vercelOwnerUserId = userId;
+          await new Promise<void>((resolve) => req.session.save(() => resolve()));
+        }
       }
+
+      if (!meta.ownerUserId) {
+        meta.ownerUserId = userId;
+        fs.writeFileSync(metaPath, JSON.stringify(meta));
+      }
+
+      const record = store.create(id, meta.name, userId);
+
+      // Build initial dashboard component rows (Vercel and/or Render) for this deploy.
+      const components: CreateDeploymentComponentInput[] = [
+        ...backendsOf(plan).map(() => ({ provider: "render" as const, componentType: "backend" as const, status: "queued" as const })),
+        ...(frontendsOf(plan).length > 0 && vercel
+          ? [{ provider: "vercel" as const, componentType: "frontend" as const, status: "queued" as const }]
+          : []),
+      ];
+
+      let initialHistorySaved = false;
+      let initialWarning: string | undefined;
+      if (!dashboardRepo.isConfigured()) {
+        initialWarning = DB_NOT_CONFIGURED_WARNING;
+      } else if (components.length > 0) {
+        try {
+          const project = await dashboardRepo.upsertProject({
+            userId,
+            appProjectId: id,
+            name: meta.name,
+            framework: inferFramework(plan),
+            projectType: inferProjectType(plan.services),
+          });
+          await dashboardRepo.createDeploymentRows(userId, project.id, record.id, components);
+          initialHistorySaved = true;
+        } catch {
+          console.error("Dashboard persistence failed while starting deployment.");
+          initialWarning = DB_WRITE_FAILED_WARNING;
+        }
+      }
+
+      store.setPersistence(record.id, {
+        historySaved: initialHistorySaved,
+        ...(initialWarning ? { persistenceWarning: initialWarning } : {}),
+      });
+
+      res.status(202).json({
+        deploymentId: record.id,
+        historySaved: initialHistorySaved,
+        ...(initialWarning ? { persistenceWarning: initialWarning } : {}),
+      });
+
+      // Deliberately not awaited: the reply has already been sent.
+      // Ownership of releaseUserOp transfers to runDeployment's finally block.
+      handedOff = true;
+      const cacheDir = path.join(dataDir, "cache");
+      void runDeployment(
+        record.id,
+        { projectDir, projectName: meta.name, plan, cacheDir, envVars, vercel },
+        store,
+        initialHistorySaved ? { userId, repo: dashboardRepo, components, hostingRepo } : undefined,
+        { coordinator, releaseUserOp },
+      );
+    } finally {
+      if (!handedOff) releaseUserOp();
     }
-
-    store.setPersistence(record.id, {
-      historySaved: initialHistorySaved,
-      ...(initialWarning ? { persistenceWarning: initialWarning } : {}),
-    });
-
-    res.status(202).json({
-      deploymentId: record.id,
-      historySaved: initialHistorySaved,
-      ...(initialWarning ? { persistenceWarning: initialWarning } : {}),
-    });
-
-    // Deliberately not awaited: the reply has already been sent.
-    const cacheDir = path.join(dataDir, "cache");
-    void runDeployment(
-      record.id,
-      { projectDir, projectName: meta.name, plan, cacheDir, envVars, vercel },
-      store,
-      initialHistorySaved ? { userId, repo: dashboardRepo, components, hostingRepo } : undefined,
-    );
   });
 
   router.get("/deployments/:id", requireAuth, (req, res) => {
@@ -380,7 +400,10 @@ export async function runDeployment(
   options: Pick<DeployAllOptions, "projectDir" | "projectName" | "plan" | "cacheDir" | "envVars" | "vercel">,
   store: DeploymentStore,
   persistence?: PersistenceContext,
+  lifecycle?: { coordinator?: UserDeletionCoordinator; releaseUserOp?: () => void },
 ): Promise<void> {
+  const coordinator = lifecycle?.coordinator ?? deletionCoordinator;
+  const userId = persistence?.userId;
   const extraSecrets = [
     ...Object.values(options.envVars ?? {}),
     ...(options.vercel?.token ? [options.vercel.token] : []),
@@ -394,11 +417,12 @@ export async function runDeployment(
   let queue: Promise<void> = Promise.resolve();
 
   const enqueueUpdate = (update: ComponentUpdate) => {
-    if (!persistence) return;
+    if (!persistence || coordinator.isUserDeletingOrDeleted(persistence.userId)) return;
     if (update.status === "live" || update.status === "failed" || update.status === "cancelled") {
       finalized.add(`${update.provider}:${update.componentType}`);
     }
     queue = queue.then(async () => {
+      if (coordinator.isUserDeletingOrDeleted(persistence.userId)) return;
       try {
         await persistence.repo.updateComponentDeployment(
           persistence.userId,
@@ -484,12 +508,14 @@ export async function runDeployment(
         }
       : {};
     // Note: DB persistence failures NEVER turn a live hosting deployment into failed.
-    store.finish(deploymentId, {
-      status: result.status,
-      services: result.services,
-      ...(result.error ? { error: sanitizeError(result.error) } : {}),
-      ...persistenceFields,
-    });
+    if (!userId || !coordinator.isUserDeletingOrDeleted(userId)) {
+      store.finish(deploymentId, {
+        status: result.status,
+        services: result.services,
+        ...(result.error ? { error: sanitizeError(result.error) } : {}),
+        ...persistenceFields,
+      });
+    }
   } catch (error) {
     const message = cleanText(error instanceof Error ? error.message : "The deployment stopped unexpectedly.", 600);
     finalizeRemaining(message);
@@ -500,11 +526,15 @@ export async function runDeployment(
           ...(persistenceOk ? {} : { persistenceWarning: persistenceWarning ?? DB_WRITE_FAILED_WARNING }),
         }
       : {};
-    store.finish(deploymentId, {
-      status: "failed",
-      services: [],
-      error: { message, logs: [] },
-      ...persistenceFields,
-    });
+    if (!userId || !coordinator.isUserDeletingOrDeleted(userId)) {
+      store.finish(deploymentId, {
+        status: "failed",
+        services: [],
+        error: { message, logs: [] },
+        ...persistenceFields,
+      });
+    }
+  } finally {
+    lifecycle?.releaseUserOp?.();
   }
 }

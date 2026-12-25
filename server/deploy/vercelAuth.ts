@@ -1,4 +1,5 @@
 import type { Request } from "express";
+import { deletionCoordinator, type UserDeletionCoordinator } from "../auth/deletionLock.js";
 import type { HostingAccountsRepository } from "../db/hostingAccounts.js";
 import {
   getValidIntegrationAuth,
@@ -239,7 +240,20 @@ export async function resolveVercelAuthForUser(
   hostingRepo: HostingAccountsRepository | undefined,
   config: IntegrationConfig,
   fetchImpl?: typeof fetch,
+  coordinator: UserDeletionCoordinator = deletionCoordinator,
 ): Promise<VercelAuthResult> {
+  if (coordinator.isUserDeletingOrDeleted(userId)) {
+    return {
+      auth: null,
+      status: "disconnected",
+      error: "Account deletion is currently in progress or complete.",
+    };
+  }
+  if (req.session?.vercelOwnerUserId && coordinator.isUserDeleted(req.session.vercelOwnerUserId)) {
+    delete req.session.vercel;
+    delete req.session.vercelOwnerUserId;
+    return { auth: null, status: "disconnected" };
+  }
   if (hostingRepo?.isConfigured()) {
     return resolvePersistentVercelAuth(userId, hostingRepo, config, fetchImpl);
   }

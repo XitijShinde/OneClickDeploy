@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import express, { Router, type Request } from "express";
+import { deletionCoordinator, type UserDeletionCoordinator } from "../auth/deletionLock.js";
 import { createRequireAuth, extractBearerToken, type VerifyTokenFn } from "../auth/middleware.js";
 import { verifySupabaseToken } from "../auth/supabase.js";
 import type { HostingAccountsRepository } from "../db/hostingAccounts.js";
@@ -65,6 +66,7 @@ export type IntegrationRouterOptions = {
   nonceStore?: OAuthNonceStore;
   getConfig?: () => IntegrationConfig;
   verifyToken?: VerifyTokenFn;
+  coordinator?: UserDeletionCoordinator;
 };
 
 type InstallStatePayload = {
@@ -277,6 +279,7 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
   const requireAuth = createRequireAuth({ verifyToken });
   const hostingRepo = options.hostingRepo;
   const nonceStore = options.nonceStore ?? createSupabaseOAuthNonceStore();
+  const coordinator = options.coordinator ?? deletionCoordinator;
   const router = Router();
   router.use(express.json({ limit: "16kb" }));
 
@@ -523,66 +526,91 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
       tokenData.team_id ??
       (typeof req.query.teamId === "string" && req.query.teamId ? req.query.teamId : null);
     const boundUserId = parsedCookie.userId ?? sessionPendingUser;
-    const sessionKey = installationId || tokenData.user_id || crypto.randomUUID();
-    const expiresAt =
-      typeof tokenData.expires_in === "number" ? Date.now() + tokenData.expires_in * 1000 : null;
-
-    const { label: accountName, accountId: fetchedAccountId } = await fetchAccountMeta(
-      tokenData.access_token,
-      teamId,
-    );
-    const providerAccountId = fetchedAccountId ?? tokenData.user_id ?? teamId ?? null;
-
-    // Persist encrypted credentials in Supabase when configured and bound to a user.
-    if (boundUserId && hostingRepo?.isConfigured()) {
-      try {
-        await hostingRepo.upsertConnectedAccount({
-          userId: boundUserId,
-          provider: "vercel",
-          providerAccountId,
-          accountName,
-          installationId,
-          teamId,
-          isTeam: Boolean(teamId),
-          accessToken: tokenData.access_token,
-          tokenExpiresAt: expiresAt,
-        });
-      } catch {
-        console.error("Failed to persist Vercel connection in Supabase.");
-        if (req.session) delete req.session.pendingVercelUserId;
-        if (req.headers.accept?.includes("text/html")) {
-          res.redirect(`${config.appUrl}/?vercel_error=storage`);
-          return;
-        }
-        res.status(500).json({ error: "Connected to Vercel, but could not save the connection securely." });
+    // Coordinate with account deletion before mutating hosting_accounts,
+    // tokenStore, or session state.
+    const releaseUserOp = boundUserId ? coordinator.tryBeginUserOperation(boundUserId) : () => {};
+    if (!releaseUserOp) {
+      if (req.session) {
+        delete req.session.pendingVercelUserId;
+        delete req.session.pendingVercelReturnTo;
+      }
+      if (req.headers.accept?.includes("text/html")) {
+        res.redirect(`${config.appUrl}${returnPath}?vercel_error=deleting`);
         return;
       }
+      res.status(409).json({
+        error: "Account deletion is currently in progress.",
+        code: "account_deletion_in_progress",
+      });
+      return;
     }
 
-    await options.tokenStore.set(sessionKey, {
-      accessToken: tokenData.access_token,
-      installationId,
-      teamId,
-      expiresAt,
-    });
+    try {
+      const baseSessionKey = installationId || tokenData.user_id || crypto.randomUUID();
+      const sessionKey = boundUserId ? `user:${boundUserId}:${baseSessionKey}` : baseSessionKey;
+      const expiresAt =
+        typeof tokenData.expires_in === "number" ? Date.now() + tokenData.expires_in * 1000 : null;
 
-    req.session.vercel = {
-      sessionKey,
-      accountName,
-      isTeam: Boolean(teamId),
-      teamId,
-      installationId,
-    };
-    if (boundUserId) {
-      req.session.vercelOwnerUserId = boundUserId;
+      const { label: accountName, accountId: fetchedAccountId } = await fetchAccountMeta(
+        tokenData.access_token,
+        teamId,
+      );
+      const providerAccountId = fetchedAccountId ?? tokenData.user_id ?? teamId ?? null;
+
+      // Persist encrypted credentials in Supabase when configured and bound to a user.
+      if (boundUserId && hostingRepo?.isConfigured()) {
+        try {
+          await hostingRepo.upsertConnectedAccount({
+            userId: boundUserId,
+            provider: "vercel",
+            providerAccountId,
+            accountName,
+            installationId,
+            teamId,
+            isTeam: Boolean(teamId),
+            accessToken: tokenData.access_token,
+            tokenExpiresAt: expiresAt,
+          });
+        } catch {
+          console.error("Failed to persist Vercel connection in Supabase.");
+          if (req.session) delete req.session.pendingVercelUserId;
+          if (req.headers.accept?.includes("text/html")) {
+            res.redirect(`${config.appUrl}/?vercel_error=storage`);
+            return;
+          }
+          res.status(500).json({ error: "Connected to Vercel, but could not save the connection securely." });
+          return;
+        }
+      }
+
+      await options.tokenStore.set(sessionKey, {
+        accessToken: tokenData.access_token,
+        installationId,
+        teamId,
+        expiresAt,
+        ...(boundUserId ? { ownerUserId: boundUserId } : {}),
+      });
+
+      req.session.vercel = {
+        sessionKey,
+        accountName,
+        isTeam: Boolean(teamId),
+        teamId,
+        installationId,
+      };
+      if (boundUserId) {
+        req.session.vercelOwnerUserId = boundUserId;
+      }
+      delete req.session.pendingVercelUserId;
+      delete req.session.pendingVercelReturnTo;
+      await new Promise<void>((resolve, reject) => {
+        req.session.save((err) => (err ? reject(err) : resolve()));
+      });
+
+      res.redirect(`${config.appUrl}${returnPath}`);
+    } finally {
+      releaseUserOp();
     }
-    delete req.session.pendingVercelUserId;
-    delete req.session.pendingVercelReturnTo;
-    await new Promise<void>((resolve, reject) => {
-      req.session.save((err) => (err ? reject(err) : resolve()));
-    });
-
-    res.redirect(`${config.appUrl}${returnPath}`);
   });
 
   router.get("/me", async (req, res) => {
@@ -630,6 +658,16 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
         });
         return;
       }
+    }
+
+    // If the session references a deleted user, purge residual Vercel session
+    // fields immediately so old browser sessions cannot expose or reuse them.
+    if (req.session?.vercelOwnerUserId && coordinator.isUserDeleted(req.session.vercelOwnerUserId)) {
+      delete req.session.vercel;
+      delete req.session.vercelOwnerUserId;
+      delete req.session.pendingVercelUserId;
+      delete req.session.pendingVercelReturnTo;
+      req.session.save(() => {});
     }
 
     // If this Vercel session is bound to a OneClick Deploy user, never expose
@@ -726,11 +764,23 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
           // Best-effort uninstall; always clear local session and token.
         }
       }
-      await options.tokenStore.delete(vercel.sessionKey);
+      if (authUser && options.tokenStore.deleteIfOwnedBy && options.tokenStore.getOwner?.(vercel.sessionKey) !== undefined) {
+        const owner = options.tokenStore.getOwner(vercel.sessionKey);
+        if (owner === authUser.id || owner === null) {
+          await options.tokenStore.delete(vercel.sessionKey);
+        }
+      } else {
+        await options.tokenStore.delete(vercel.sessionKey);
+      }
     }
 
     if (req.sessionID && ownerMatchesCaller) {
-      await options.tokenStore.delete(pastedTokenKey(req.sessionID));
+      const pastedKey = pastedTokenKey(req.sessionID);
+      if (authUser && options.tokenStore.getOwner?.(pastedKey) && options.tokenStore.getOwner(pastedKey) !== authUser.id) {
+        // Never delete a pasted token owned by another user.
+      } else {
+        await options.tokenStore.delete(pastedKey);
+      }
     }
 
     // Clear ONLY Vercel-specific session fields so unrelated session data
@@ -768,24 +818,38 @@ export function createIntegrationRouter(options: IntegrationRouterOptions): Rout
       return;
     }
 
-    req.session.vercel = {
-      sessionKey: pastedTokenKey(req.sessionID),
-      accountName: "Personal token",
-      isTeam: false,
-      teamId: null,
-      installationId: null,
-    };
-    req.session.vercelOwnerUserId = req.authUser!.id;
-    await options.tokenStore.set(pastedTokenKey(req.sessionID), {
-      accessToken: token,
-      installationId: null,
-      teamId: null,
-      expiresAt: null,
-    });
-    await new Promise<void>((resolve, reject) => {
-      req.session.save((err) => (err ? reject(err) : resolve()));
-    });
-    res.json({ ok: true });
+    const releaseUserOp = coordinator.tryBeginUserOperation(req.authUser!.id);
+    if (!releaseUserOp) {
+      res.status(409).json({
+        error: "Account deletion is currently in progress.",
+        code: "account_deletion_in_progress",
+      });
+      return;
+    }
+
+    try {
+      req.session.vercel = {
+        sessionKey: pastedTokenKey(req.sessionID),
+        accountName: "Personal token",
+        isTeam: false,
+        teamId: null,
+        installationId: null,
+      };
+      req.session.vercelOwnerUserId = req.authUser!.id;
+      await options.tokenStore.set(pastedTokenKey(req.sessionID), {
+        accessToken: token,
+        installationId: null,
+        teamId: null,
+        expiresAt: null,
+        ownerUserId: req.authUser!.id,
+      });
+      await new Promise<void>((resolve, reject) => {
+        req.session.save((err) => (err ? reject(err) : resolve()));
+      });
+      res.json({ ok: true });
+    } finally {
+      releaseUserOp();
+    }
   });
 
   return router;

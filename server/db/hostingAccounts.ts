@@ -74,6 +74,7 @@ export interface HostingAccountsRepository {
   withRefreshLock<T>(key: string, fn: () => Promise<T>): Promise<T>;
   tryAcquireRefreshLease?(userId: string, provider: HostingProvider, leaseMs?: number): Promise<boolean>;
   releaseRefreshLease?(userId: string, provider: HostingProvider): Promise<void>;
+  hasOtherUserWithInstallation?(installationId: string, excludeUserId: string): Promise<boolean>;
 }
 
 const SAFE_COLUMNS = [
@@ -377,6 +378,20 @@ export function createSupabaseHostingAccountsRepository(
         .update({ refresh_locked_until: null })
         .eq("user_id", userId)
         .eq("provider", provider);
+    },
+
+    async hasOtherUserWithInstallation(installationId, excludeUserId) {
+      if (!installationId) return false;
+      const client = requireClient();
+      const { data, error } = await client
+        .from("hosting_accounts")
+        .select("id")
+        .eq("installation_id", installationId)
+        .neq("user_id", excludeUserId)
+        .limit(1);
+      // Fail closed: if we cannot confirm it is not shared, treat as shared.
+      if (error) return true;
+      return Boolean(data && data.length > 0);
     },
   };
 }

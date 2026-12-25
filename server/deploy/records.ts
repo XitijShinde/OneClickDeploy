@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { LIMITS } from "../analyzer/config.js";
+import { deletionCoordinator, type UserDeletionCoordinator } from "../auth/deletionLock.js";
 import {
   DeploymentSchema,
   type DeployEvent,
@@ -27,11 +28,16 @@ export type DeploymentStore = {
   setPersistence(id: string, update: { historySaved: boolean; persistenceWarning?: string }): void;
   finish(id: string, update: Pick<Deployment, "status" | "services"> & { error?: Deployment["error"]; historySaved?: boolean; persistenceWarning?: string }): void;
   all(): Deployment[];
+  hasActiveForUser?(userId: string): boolean;
+  deleteByUserId?(userId: string): { deleted: number; errors: string[] };
 };
 
 const MAX_EVENTS = 60;
 
-export function createDeploymentStore(dataDir: string): DeploymentStore {
+export function createDeploymentStore(
+  dataDir: string,
+  coordinator: UserDeletionCoordinator = deletionCoordinator,
+): DeploymentStore {
   const dir = path.join(dataDir, "deployments");
   fs.mkdirSync(dir, { recursive: true });
 
@@ -41,7 +47,11 @@ export function createDeploymentStore(dataDir: string): DeploymentStore {
 
   const fileFor = (id: string) => path.join(dir, `${id}.json`);
 
+  const blocked = (userId: string | undefined) =>
+    Boolean(userId && coordinator.isUserDeleted(userId));
+
   const save = (record: Deployment) => {
+    if (blocked(record.userId)) return;
     live.set(record.id, record);
     fs.writeFileSync(fileFor(record.id), JSON.stringify(record, null, 2));
   };
@@ -56,6 +66,9 @@ export function createDeploymentStore(dataDir: string): DeploymentStore {
 
   return {
     create(projectId, projectName, userId) {
+      if (blocked(userId)) {
+        throw new Error("Cannot create a deployment record for a deleted account.");
+      }
       const record: Deployment = {
         id: crypto.randomUUID(),
         projectId,
@@ -129,6 +142,60 @@ export function createDeploymentStore(dataDir: string): DeploymentStore {
         .filter((name) => name.endsWith(".json"))
         .map((name) => load(name.replace(/\.json$/, "")))
         .filter((record): record is Deployment => record !== null);
+    },
+
+    hasActiveForUser(userId) {
+      if (!userId) return false;
+      for (const record of live.values()) {
+        if (record.userId === userId && record.status === "running") return true;
+      }
+      if (!fs.existsSync(dir)) return false;
+      for (const name of fs.readdirSync(dir)) {
+        if (!name.endsWith(".json")) continue;
+        const record = load(name.replace(/\.json$/, ""));
+        if (record?.userId === userId && record.status === "running") return true;
+      }
+      return false;
+    },
+
+    deleteByUserId(userId) {
+      if (!userId) return { deleted: 0, errors: [] };
+      const errors: string[] = [];
+      let deleted = 0;
+
+      for (const [id, record] of live.entries()) {
+        if (record.userId === userId) live.delete(id);
+      }
+
+      if (!fs.existsSync(dir)) return { deleted, errors };
+      let names: string[];
+      try {
+        names = fs.readdirSync(dir).filter((name) => name.endsWith(".json"));
+      } catch (err) {
+        return {
+          deleted,
+          errors: [err instanceof Error ? err.message.slice(0, 180) : "Could not list deployment records."],
+        };
+      }
+
+      for (const name of names) {
+        const id = name.replace(/\.json$/, "");
+        let record: Deployment | null = null;
+        try {
+          record = load(id);
+        } catch {
+          continue;
+        }
+        if (record?.userId !== userId) continue;
+        live.delete(id);
+        try {
+          fs.rmSync(fileFor(id), { force: true });
+          deleted += 1;
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message.slice(0, 180) : "Could not remove deployment record.");
+        }
+      }
+      return { deleted, errors };
     },
   };
 }

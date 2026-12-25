@@ -1,4 +1,5 @@
 import express, { Router } from "express";
+import { deletionCoordinator, type UserDeletionCoordinator } from "../auth/deletionLock.js";
 import { createRequireAuth, type AuthMiddlewareOptions } from "../auth/middleware.js";
 import {
   createSupabaseHostingAccountsRepository,
@@ -17,6 +18,7 @@ export type HostingRouterOptions = {
   auth?: AuthMiddlewareOptions;
   getIntegrationConfig?: () => IntegrationConfig;
   fetchImpl?: typeof fetch;
+  coordinator?: UserDeletionCoordinator;
 };
 
 export function createHostingRouter(options: HostingRouterOptions = {}): Router {
@@ -24,6 +26,7 @@ export function createHostingRouter(options: HostingRouterOptions = {}): Router 
   const requireAuth = createRequireAuth(options.auth);
   const getConfig = options.getIntegrationConfig ?? readIntegrationConfigFromEnv;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const coordinator = options.coordinator ?? deletionCoordinator;
   const router = Router();
 
   router.use("/hosting", requireAuth, express.json({ limit: "16kb" }));
@@ -107,13 +110,24 @@ export function createHostingRouter(options: HostingRouterOptions = {}): Router 
 
   // Prepares an authenticated OAuth reconnect flow bound to the current user.
   router.post("/hosting/accounts/vercel/reconnect", (req, res) => {
+    const release = coordinator.tryBeginUserOperation(req.authUser!.id);
+    if (!release) {
+      res.status(409).json({
+        error: "Account deletion is currently in progress.",
+        code: "account_deletion_in_progress",
+      });
+      return;
+    }
+
     const config = getConfig();
     if (!config.clientId || !config.clientSecret || !config.slug || !config.cookieSecret) {
+      release();
       res.status(503).json({ error: "Vercel OAuth integration is not configured on the server." });
       return;
     }
 
     if (!req.session) {
+      release();
       res.json({ installUrl: "/api/integrations/vercel/install" });
       return;
     }
@@ -121,6 +135,7 @@ export function createHostingRouter(options: HostingRouterOptions = {}): Router 
     req.session.pendingVercelUserId = req.authUser!.id;
     req.session.pendingVercelReturnTo = "/dashboard/accounts";
     req.session.save(() => {
+      release();
       res.json({ installUrl: "/api/integrations/vercel/install" });
     });
   });
@@ -135,6 +150,15 @@ export function createHostingRouter(options: HostingRouterOptions = {}): Router 
     if (!hostingRepo.isConfigured()) {
       res.status(503).json({
         error: "Connected accounts storage is not configured on the server yet.",
+      });
+      return;
+    }
+
+    const release = coordinator.tryBeginUserOperation(userId);
+    if (!release) {
+      res.status(409).json({
+        error: "Account deletion is currently in progress.",
+        code: "account_deletion_in_progress",
       });
       return;
     }
@@ -181,7 +205,17 @@ export function createHostingRouter(options: HostingRouterOptions = {}): Router 
       const updated = await hostingRepo.disconnectAccount(userId, "vercel");
 
       if (options.tokenStore && req.session?.vercel && req.session.vercelOwnerUserId === userId) {
-        await options.tokenStore.delete(req.session.vercel.sessionKey);
+        if (options.tokenStore.deleteIfOwnedBy && options.tokenStore.getOwner?.(req.session.vercel.sessionKey)) {
+          await options.tokenStore.deleteIfOwnedBy(req.session.vercel.sessionKey, userId);
+        } else if (options.tokenStore.getOwner?.(req.session.vercel.sessionKey) === null) {
+          // Legacy unowned entry: only remove if not referenced by another user.
+          const shared = req.session.vercel.installationId && hostingRepo.hasOtherUserWithInstallation
+            ? await hostingRepo.hasOtherUserWithInstallation(req.session.vercel.installationId, userId).catch(() => true)
+            : true;
+          if (!shared) await options.tokenStore.delete(req.session.vercel.sessionKey);
+        } else {
+          await options.tokenStore.delete(req.session.vercel.sessionKey);
+        }
       }
       if (req.session && (!req.session.vercelOwnerUserId || req.session.vercelOwnerUserId === userId)) {
         delete req.session.vercel;
@@ -199,6 +233,8 @@ export function createHostingRouter(options: HostingRouterOptions = {}): Router 
       });
     } catch {
       res.status(500).json({ error: "Could not disconnect your Vercel account." });
+    } finally {
+      release();
     }
   });
 

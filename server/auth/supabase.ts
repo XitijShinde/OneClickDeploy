@@ -61,6 +61,115 @@ function toAuthUser(user: User): AuthUser {
   };
 }
 
+export const REAUTH_MAX_AGE_SEC = 5 * 60;
+const ALLOWED_REAUTH_METHODS = new Set(["oauth", "otp", "email/otp"]);
+
+export type ReauthVerification = {
+  recent: boolean;
+  method: string | null;
+  authenticatedAt: string | null;
+  expiresInSec: number;
+  reason?: "missing_token" | "malformed_token" | "subject_mismatch" | "missing_amr" | "invalid_timestamp" | "future_timestamp" | "expired";
+};
+
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    return decoded && typeof decoded === "object" && !Array.isArray(decoded)
+      ? (decoded as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks whether a token that has ALREADY been verified live via Supabase
+ * `auth.getUser(token)` proves interactive reauthentication within the last
+ * 5 minutes.
+ *
+ * Strictly inspects JWT `amr` method timestamps (never `iat`, because token
+ * refresh updates `iat` without reauthenticating the user) and fails closed
+ * on missing, malformed, mismatched-subject, future, or expired timestamps.
+ */
+export function verifyRecentReauth(
+  verifiedToken: string,
+  expectedUserId: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): ReauthVerification {
+  if (!verifiedToken) {
+    return { recent: false, method: null, authenticatedAt: null, expiresInSec: 0, reason: "missing_token" };
+  }
+  const payload = decodeJwtPayload(verifiedToken);
+  if (!payload) {
+    return { recent: false, method: null, authenticatedAt: null, expiresInSec: 0, reason: "malformed_token" };
+  }
+  if (payload.sub !== expectedUserId) {
+    return { recent: false, method: null, authenticatedAt: null, expiresInSec: 0, reason: "subject_mismatch" };
+  }
+  if (!Array.isArray(payload.amr) || payload.amr.length === 0) {
+    return { recent: false, method: null, authenticatedAt: null, expiresInSec: 0, reason: "missing_amr" };
+  }
+
+  let bestMethod: string | null = null;
+  let bestTs = -1;
+  let sawFuture = false;
+  let sawInvalid = false;
+
+  for (const entry of payload.amr) {
+    if (!entry || typeof entry !== "object") {
+      sawInvalid = true;
+      continue;
+    }
+    const { method, timestamp } = entry as { method?: unknown; timestamp?: unknown };
+    if (typeof method !== "string" || !ALLOWED_REAUTH_METHODS.has(method.toLowerCase())) {
+      continue;
+    }
+    if (typeof timestamp !== "number" || !Number.isFinite(timestamp) || timestamp <= 0) {
+      sawInvalid = true;
+      continue;
+    }
+    if (timestamp > nowSec) {
+      sawFuture = true;
+      continue;
+    }
+    if (timestamp > bestTs) {
+      bestTs = timestamp;
+      bestMethod = method.toLowerCase();
+    }
+  }
+
+  if (bestTs < 0) {
+    return {
+      recent: false,
+      method: null,
+      authenticatedAt: null,
+      expiresInSec: 0,
+      reason: sawFuture ? "future_timestamp" : sawInvalid ? "invalid_timestamp" : "missing_amr",
+    };
+  }
+
+  const ageSec = nowSec - bestTs;
+  if (ageSec > REAUTH_MAX_AGE_SEC) {
+    return {
+      recent: false,
+      method: bestMethod,
+      authenticatedAt: new Date(bestTs * 1000).toISOString(),
+      expiresInSec: 0,
+      reason: "expired",
+    };
+  }
+
+  return {
+    recent: true,
+    method: bestMethod,
+    authenticatedAt: new Date(bestTs * 1000).toISOString(),
+    expiresInSec: Math.max(0, REAUTH_MAX_AGE_SEC - ageSec),
+  };
+}
+
 /**
  * Verifies a Supabase access token server-side with Supabase Auth.
  * Never logs the token or raw error details.
