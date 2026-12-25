@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, NavLink, useNavigate } from "react-router-dom";
 import { useAuth, userInitials, type AppUser } from "../lib/auth";
+import { SnowButton } from "./Snow";
 import { Logo } from "./ui";
 
 function Avatar({ user, size = "sm" }: { user: AppUser; size?: "sm" | "lg" }) {
@@ -77,6 +78,8 @@ export function Navbar({ onHomeClick }: { onHomeClick?: () => void }) {
         >
           <Logo />
         </Link>
+
+        <SnowButton />
 
         {/* Desktop navigation */}
         <nav aria-label="Main navigation" className="hidden items-center gap-6 md:flex">

@@ -7,6 +7,7 @@ import { diagnoseFailure } from "./logs/diagnose.js";
 import { followRenderLogs, type LogFollower } from "./logs/render.js";
 import { createLogSession } from "./logs/session.js";
 import { deployToRender, renderBuildCommand, updateEnvAndRedeploy, type RenderOptions, type RenderStage } from "./render.js";
+import { addressNote, renderNameFor } from "./siteName.js";
 import { deployToVercel, type VercelDeployOptions } from "./vercelDeploy.js";
 
 // The deploy order is forced by what each step needs from the one before it:
@@ -30,6 +31,7 @@ export type DeployAllOptions = {
   vercel?: VercelDeployOptions | null; // Null when no Vercel account is connected.
   envVars?: Record<string, string>; // Settings the user typed on the page.
   target?: UpdateTarget;
+  siteName?: string; // The name the user picked for the links of a new project.
   provider?: AiProvider | null;
   cacheDir?: string; // Where AI diagnoses are cached by log hash.
   logPollMs?: number;
@@ -170,6 +172,7 @@ async function deployBackend(
   reporter.onComponentUpdate?.({ provider: "render", componentType: "backend", status: "queued" });
   logs.stage("code", "Getting your code ready");
   emit("pushing", "running", "Copying your backend into a private repository");
+  const pickedName = options.siteName && renderNameFor(options.siteName, { frontend: frontendsOf(options.plan).length > 0, backend: true });
   const push = await pushProjectToGitHub(options.projectDir, service.rootDirectory, options.projectName, {
     ...options.github,
     // A generated Dockerfile only exists in the plan, so it is added here.
@@ -183,9 +186,9 @@ async function deployBackend(
   let follower: LogFollower | null = null;
   const result = await deployToRender(
     {
-      // Render names must be unique in the account, so the same project can be
-      // deployed again. The repo's random suffix makes it so.
-      name: `${options.projectName}-api-${push.repoName.split("-").at(-1)}`,
+      // Render names must be unique in the account. Without a picked name, the
+      // repo's random suffix lets the same project be deployed again.
+      name: pickedName || `${options.projectName}-api-${push.repoName.split("-").at(-1)}`,
       repoUrl: push.repoUrl,
       branch: push.branch,
       rootDir: "",
@@ -309,7 +312,7 @@ async function deployBackend(
     ...(deferLive ? {} : { completedAt: new Date().toISOString() }),
   });
   logs.stage("live", "Your app is live");
-  emit("live", "done", result.url ? `Live at ${result.url}` : "Live", result.url ?? undefined);
+  emit("live", "done", result.url ? `Live at ${result.url}${addressNote(result.url, pickedName && `${pickedName}.onrender.com`)}` : "Live", result.url ?? undefined);
   reporter.onSummary?.(successSummary("backend", options.projectName, result.url, startedAt));
   return { deployed };
 }
@@ -354,6 +357,7 @@ async function deployFrontend(
     {
       ...vercel,
       existingProject: options.target?.vercel,
+      siteName: options.siteName,
       onDeploymentCreated: (deploymentId, projectName, projectId) => {
         reporter.onComponentUpdate?.({
           provider: "vercel",
@@ -437,7 +441,7 @@ async function deployFrontend(
     "done",
     result.protectionDetected
       ? "Live, but Vercel asks visitors to sign in. Turn off Deployment Protection in the project's settings."
-      : `Live at ${result.url}`,
+      : `Live at ${result.url}${addressNote(result.url, options.siteName && `${options.siteName}.vercel.app`)}`,
     result.url ?? undefined,
   );
   reporter.onSummary?.(successSummary("frontend", options.projectName, result.url, startedAt));

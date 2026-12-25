@@ -303,7 +303,23 @@ Done:
     account is connected, or the backend's language changed
   - Tested with fake hosts only. A real update, and whether the old site stays
     online when a new build fails, are still to be tried
-- 358 passing tests, 2 skipped on Windows (symlinks)
+- **Picking the site name** (branch `feature/choose-site-name`):
+  - A "Site name" box on the results page. `notes` gives `notes.vercel.app` and
+    `notes-api.onrender.com`; a backend alone gets `notes.onrender.com`. Blank
+    means we add a random ending, as before. Updates keep their links
+  - `server/deploy/siteName.ts` checks the name while typing
+    (`GET /api/site-name`) and again on Deploy: both addresses, the user's
+    Vercel projects and our Render services. It's a good guess; the host decides
+  - We never deploy onto a Vercel project that already has the name, because
+    that would replace the other site
+  - Name checks tried against the real hosts; a real deploy with a picked name
+    is still to be tried. Custom domains (`mysite.com`) aren't supported
+- Our own site runs on a Google Cloud VM (systemd service `oneclick` behind
+  Caddy for HTTPS), not on Render, because free Render services sleep
+- New logo (`components/ui/Logo.tsx`, same shape in `client/public/favicon.svg`)
+  and light snow with a "Stop snow" button in the top bar (`components/Snow.tsx`,
+  `lib/snow.ts`). December and January only; off at first for reduced motion
+- 372 passing tests, 2 skipped on Windows (symlinks)
 
 Not done:
 - "Connect Vercel" sign-in has only been tested with mocks: it needs a Vercel

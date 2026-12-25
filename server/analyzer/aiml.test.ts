@@ -374,7 +374,7 @@ describe("a dropped connection while creating the service", () => {
         return json({ service: { id: "srv-new" } }, 201);
       }
       if (url.includes("/services?name=")) {
-        return json(serviceMadeBeforeDrop ? [{ service: { id: "srv-made", name: "chat-api-abc123" } }] : []);
+        return json(serviceMadeBeforeDrop ? [{ service: { id: "srv-made", name: "chat-api-abc123", repo: deployRequest.repoUrl } }] : []);
       }
       if (url.includes("/deploys")) return json([{ deploy: { id: "dep-1", status: "live" } }]);
       return json({ serviceDetails: { url: "https://chat.onrender.com" } });

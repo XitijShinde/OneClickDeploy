@@ -11,6 +11,7 @@ import {
   getPendingDeployProject,
   savePendingDeployProject,
 } from "./lib/pendingDeploy";
+import { Snow } from "./components/Snow";
 import { saveUpdateTarget, usePreviousProject } from "./lib/previousProject";
 import { screenOf } from "./lib/screen";
 import { useVercel } from "./lib/vercel";
@@ -160,14 +161,14 @@ function DeployWorkspace() {
     });
   };
 
-  const handleDeploy = (env: Record<string, string>) => {
+  const handleDeploy = (env: Record<string, string>, siteName?: string) => {
     if (!user) {
       if (projectId) savePendingDeployProject(projectId);
       navigate("/login?next=/");
       return;
     }
     setResumedAfterLogin(false);
-    void start(env, earlier.choice === "update" ? earlier.previous?.id : undefined);
+    void start(env, earlier.choice === "update" ? earlier.previous?.id : undefined, siteName);
   };
 
   // The browser's Back button: each screen you reach by clicking gets a
@@ -234,6 +235,9 @@ function DeployWorkspace() {
               checkingPrevious={earlier.checking}
               updateChoice={earlier.choice}
               onChooseUpdate={earlier.setChoice}
+              projectId={projectId}
+              userId={user?.id ?? null}
+              getAccessToken={getAccessToken}
               onDeploy={handleDeploy}
               onReset={startOver}
             />
@@ -278,65 +282,68 @@ export default function App() {
   }
 
   return (
-    <Routes>
-      <Route path="/" element={<DeployWorkspace />} />
-      <Route
-        path="/login"
-        element={
-          <PageShell>
-            <LoginPage />
-          </PageShell>
-        }
-      />
-      <Route
-        path="/auth/callback"
-        element={
-          <PageShell>
-            <AuthCallbackPage />
-          </PageShell>
-        }
-      />
-      <Route
-        path="/dashboard"
-        element={
-          <PageShell>
-            <ProtectedRoute>
-              <DashboardPage />
-            </ProtectedRoute>
-          </PageShell>
-        }
-      />
-      <Route
-        path="/dashboard/accounts"
-        element={
-          <PageShell>
-            <ProtectedRoute>
-              <ConnectedAccountsPage />
-            </ProtectedRoute>
-          </PageShell>
-        }
-      />
-      <Route
-        path="/dashboard/projects/:projectId"
-        element={
-          <PageShell>
-            <ProtectedRoute>
-              <ProjectDetailsPage />
-            </ProtectedRoute>
-          </PageShell>
-        }
-      />
-      <Route
-        path="/profile"
-        element={
-          <PageShell>
-            <ProtectedRoute>
-              <ProfilePage />
-            </ProtectedRoute>
-          </PageShell>
-        }
-      />
-      <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+    <>
+      <Snow />
+      <Routes>
+        <Route path="/" element={<DeployWorkspace />} />
+        <Route
+          path="/login"
+          element={
+            <PageShell>
+              <LoginPage />
+            </PageShell>
+          }
+        />
+        <Route
+          path="/auth/callback"
+          element={
+            <PageShell>
+              <AuthCallbackPage />
+            </PageShell>
+          }
+        />
+        <Route
+          path="/dashboard"
+          element={
+            <PageShell>
+              <ProtectedRoute>
+                <DashboardPage />
+              </ProtectedRoute>
+            </PageShell>
+          }
+        />
+        <Route
+          path="/dashboard/accounts"
+          element={
+            <PageShell>
+              <ProtectedRoute>
+                <ConnectedAccountsPage />
+              </ProtectedRoute>
+            </PageShell>
+          }
+        />
+        <Route
+          path="/dashboard/projects/:projectId"
+          element={
+            <PageShell>
+              <ProtectedRoute>
+                <ProjectDetailsPage />
+              </ProtectedRoute>
+            </PageShell>
+          }
+        />
+        <Route
+          path="/profile"
+          element={
+            <PageShell>
+              <ProtectedRoute>
+                <ProfilePage />
+              </ProtectedRoute>
+            </PageShell>
+          }
+        />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </>
   );
 }

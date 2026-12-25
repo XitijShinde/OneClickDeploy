@@ -378,6 +378,18 @@ async function reuseService(s: Settings, serviceId: string, request_: DeployRequ
   return triggerDeploy(s, serviceId);
 }
 
+function serviceNamed(found: ApiResponse, name: string): any {
+  const rows: any[] = Array.isArray(found.body) ? found.body : [];
+  return rows.map((row) => row?.service).find((service) => service?.name === name);
+}
+
+/** The id of the service with this exact name, or null when there is none. */
+export async function findServiceByName(name: string, options: RenderOptions = {}): Promise<string | null> {
+  const found = await request(settings(options), `/services?name=${encodeURIComponent(name)}&limit=20`);
+  if (!found.ok) fail(found, "checking the name");
+  return serviceNamed(found, name)?.id ?? null;
+}
+
 /**
  * Sends the create request. If the connection drops, Render may or may not
  * have made the service, so we look it up by its unique name first and only
@@ -389,10 +401,10 @@ async function createService(s: Settings, body: ReturnType<typeof serviceBody>):
   } catch (error) {
     await sleep(Math.min(s.pollMs, 2_000));
     const found = await request(s, `/services?name=${encodeURIComponent(body.name)}&limit=20`);
-    const rows: any[] = found.ok && Array.isArray(found.body) ? found.body : [];
-    const existing = rows.map((row) => row?.service).find((service) => service?.name === body.name);
-    if (existing?.id) return { status: 201, ok: true, body: { service: existing } };
     if (!found.ok) throw error;
+    const existing = serviceNamed(found, body.name);
+    // People pick these names, so the repository proves the service is ours.
+    if (existing?.id && existing.repo === body.repo) return { status: 201, ok: true, body: { service: existing } };
     return request(s, "/services", { method: "POST", body });
   }
 }

@@ -76,7 +76,7 @@ describe("recognising a project by its code", () => {
 });
 
 /** GitHub, Render and Vercel, already running one full-stack project. */
-function fakeHosts(options: { siteGone?: boolean; envStatus?: number; newDeploy?: string } = {}) {
+function fakeHosts(options: { takenAddress?: string; siteGone?: boolean; envStatus?: number; newDeploy?: string } = {}) {
   const calls: { url: string; method: string; body: any }[] = [];
   const realFetch = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
@@ -87,7 +87,14 @@ function fakeHosts(options: { siteGone?: boolean; envStatus?: number; newDeploy?
     calls.push({ url, method, body });
     const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 
+    if (/\.(vercel|onrender)\.(app|com)$/.test(new URL(url).host) && !url.startsWith("https://api.") && options.takenAddress !== undefined) {
+      if (url.includes(options.takenAddress || "nothing-is-taken")) return new Response("ok");
+      return new Response("", { status: 404, headers: { "x-vercel-error": "DEPLOYMENT_NOT_FOUND", "x-render-routing": "no-server" } });
+    }
     if (url.startsWith("https://api.github.com")) {
+      if (method === "POST" && /\/repos$/.test(url)) {
+        return json({ name: "ocd-n-a1", full_name: "deploy-bot/ocd-n-a1", html_url: "https://github.com/deploy-bot/ocd-n-a1", default_branch: "main" }, 201);
+      }
       if (url.endsWith("/user")) return json({ login: "deploy-bot" });
       if (url.endsWith("/repos/deploy-bot/ocd-my-app-abc123")) {
         return json({ name: "ocd-my-app-abc123", full_name: "deploy-bot/ocd-my-app-abc123", html_url: "https://github.com/deploy-bot/ocd-my-app-abc123" });
@@ -109,6 +116,7 @@ function fakeHosts(options: { siteGone?: boolean; envStatus?: number; newDeploy?
       return json({});
     }
     if (url.startsWith("https://api.vercel.com")) {
+      if (/\/v9\/projects\/my-notes$/.test(url)) return json({ error: { code: "not_found" } }, 404);
       if (/\/projects\/prj_1$/.test(url)) return options.siteGone ? json({ error: { code: "not_found" } }, 404) : json({ id: "prj_1", name: "my-app-f00d" });
       if (url.includes("/events")) return json([]);
       if (url.includes("/v13/deployments")) return json({ id: "dpl_2", projectId: "prj_1", readyState: "READY", url: "my-app.vercel.app", alias: ["my-app.vercel.app"] });
@@ -174,7 +182,8 @@ async function startApp() {
       },
       { timeout: 8_000 },
     );
-  return { repo, project, upload, previous, deploy, finished };
+  const nameCheck = (query: string, token = "alice") => fetch(`${base}/site-name?${query}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  return { repo, project, upload, previous, deploy, finished, nameCheck };
 }
 
 const NEEDS_KEY = { "server/key.js": "const key = process.env.GROQ_API_KEY;" };
@@ -278,5 +287,46 @@ describe("updating a project", () => {
     expect((await app.deploy(NEW, typed)).status).toBe(404);
     expect((await app.deploy(NEW, { updateProjectId: "../x" })).status).toBe(400);
     for (const world of [gone, unreadable, hosts]) expect(world.calls.filter((call) => call.method !== "GET")).toHaveLength(0);
+  });
+});
+
+const DB = { DATABASE_URL: "postgres://demo" };
+
+describe("picking a site name", () => {
+  it("answers a signed-in user, and refuses names that can't be an address", async () => {
+    fakeHosts({ takenAddress: "" });
+    const app = await startApp();
+    const both = "frontend=1&backend=1";
+    expect((await app.nameCheck(`name=my-notes&${both}`, "")).status).toBe(401);
+    expect((await app.nameCheck(`name=evil.com/x&${both}`)).status).toBe(400);
+    expect(await (await app.nameCheck(`name=my-notes&${both}`)).json()).toEqual({ free: true, addresses: ["my-notes.vercel.app", "my-notes-api.onrender.com"] });
+  });
+
+  it("creates the project under that name", async () => {
+    const hosts = fakeHosts({ takenAddress: "" });
+    const app = await startApp();
+    app.upload(NEW, "my-app");
+    const { status, data } = await app.deploy(NEW, { siteName: "my-notes", env: DB });
+    expect(status).toBe(202);
+    await app.finished(data.deploymentId!);
+    expect(hosts.find("POST", /\/v1\/services$/)[0].body.name).toBe("my-notes-api");
+  });
+
+  it("stops before creating anything when the name is taken or not valid", async () => {
+    const hosts = fakeHosts({ takenAddress: "my-notes-api" });
+    const app = await startApp();
+    app.upload(NEW, "my-app");
+    expect(await app.deploy(NEW, { siteName: "my-notes", env: DB })).toMatchObject({ status: 409, data: { error: expect.stringContaining("my-notes-api.onrender.com") } });
+    expect((await app.deploy(NEW, { siteName: "My Notes!" })).status).toBe(400);
+    expect(hosts.calls.filter((call) => call.method !== "GET")).toHaveLength(0);
+  });
+
+  it("is ignored for an update, which keeps its links", async () => {
+    const hosts = fakeHosts({ takenAddress: "my-notes" });
+    const app = await startApp();
+    app.upload(NEW, "my-app");
+    const { status } = await app.deploy(NEW, { siteName: "my-notes", updateProjectId: app.project.id });
+    expect(status).toBe(202);
+    await vi.waitFor(() => expect(hosts.find("POST", /\/v13\/deployments/)[0]?.body.name).toBe("my-app-f00d"));
   });
 });
