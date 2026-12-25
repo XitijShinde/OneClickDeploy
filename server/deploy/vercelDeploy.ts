@@ -8,7 +8,7 @@ import type { FetchLike } from "./github.js";
 import type { RawLine } from "./logs/clean.js";
 import { followVercelEvents } from "./logs/vercel.js";
 import type { VercelAuth } from "./vercelAuth.js";
-import { checkUrlReachable, createDeployment, getDeployment } from "./vercel.js";
+import { checkUrlReachable, createDeployment, getDeployment, getProject } from "./vercel.js";
 
 // Puts one frontend on Vercel and waits for it: upload the files, follow the
 // build log, and report whether it went live.
@@ -18,6 +18,7 @@ export type VercelDeployOptions = VercelAuth & {
   pollMs?: number;
   timeoutMs?: number;
   existingProject?: { id: string; name: string }; // Update this one, so its URL stays the same.
+  siteName?: string; // The name the user picked for a new project.
   // Optional callback fired immediately after Vercel creates the deployment.
   onDeploymentCreated?: (deploymentId: string, projectName: string, projectId?: string | null) => void;
 };
@@ -43,6 +44,15 @@ export function vercelProjectName(projectName: string): string {
     .slice(0, 40)
     .replace(/-+$/g, "");
   return `${base || "project"}-${crypto.randomBytes(3).toString("hex")}`;
+}
+
+// Deploying to a name that already exists would replace that other site, so the
+// picked name is only used when Vercel says there is no such project.
+async function newProjectName(projectName: string, options: VercelDeployOptions): Promise<string> {
+  const { siteName } = options;
+  if (!siteName) return vercelProjectName(projectName);
+  const unused = await getProject(options.token, siteName, options.teamId, options.fetchImpl).then((found) => found === null, () => false);
+  return unused ? siteName : vercelProjectName(siteName);
 }
 
 // Read from package.json, because a full-stack plan's type doesn't say which
@@ -76,7 +86,7 @@ export async function deployToVercel(
   const files = readProjectFiles(input.projectDir, service.rootDirectory);
   if (files.length === 0) throw new Error("We found no files to upload for the frontend.");
 
-  const name = options.existingProject?.name ?? vercelProjectName(input.projectName);
+  const name = options.existingProject?.name ?? (await newProjectName(input.projectName, options));
   const created = await createDeployment(options.token, {
     name,
     projectId: options.existingProject?.id,

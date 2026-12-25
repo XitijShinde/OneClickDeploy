@@ -22,6 +22,7 @@ import { backendsOf, deployAll, frontendsOf, type ComponentUpdate, type DeployAl
 import { readIntegrationConfigFromEnv, type IntegrationConfig } from "./integration.js";
 import { createDeployRateLimiter, type RateLimitOptions } from "./rateLimit.js";
 import { createDeploymentStore, type DeploymentStore } from "./records.js";
+import { checkSiteName, validSiteName } from "./siteName.js";
 import type { TokenStore } from "./tokenStore.js";
 import { ProjectManagerError } from "../projects/manager.js";
 import { findPreviousProject, resolveUpdate, saveFingerprint, type ProjectUpdate } from "./update.js";
@@ -104,6 +105,8 @@ function sanitizeDeploymentForClient(record: Deployment): Deployment {
   };
 }
 
+const BAD_SITE_NAME = "Use 3 to 36 small letters, numbers and single hyphens for the site name, like my-notes-app.";
+
 const DB_NOT_CONFIGURED_WARNING =
   "Deployment started, but dashboard history isn't configured on the server yet.";
 const DB_WRITE_FAILED_WARNING =
@@ -180,6 +183,21 @@ export function createDeployRouter(
     }
   });
 
+  // Is this name free? Asked while the user types, and again on Deploy.
+  router.get("/site-name", requireAuth, async (req, res) => {
+    const name = validSiteName(req.query.name);
+    const parts = { frontend: req.query.frontend === "1", backend: req.query.backend === "1" };
+    if (!name) {
+      res.status(400).json({ error: BAD_SITE_NAME });
+      return;
+    }
+    const config = (options.getIntegrationConfig ?? readIntegrationConfigFromEnv)();
+    const found = parts.frontend
+      ? await resolveVercelAuthForUser(req, req.authUser!.id, options.tokenStore, hostingRepo, config).catch(() => null)
+      : null;
+    res.json(await checkSiteName(name, parts, { vercel: found?.auth }));
+  });
+
   router.post("/projects/:id/deploy", requireAuth, express.json({ limit: "64kb" }), limiter, async (req, res) => {
     const upload = openUpload(req, res);
     if (!upload) return;
@@ -188,6 +206,13 @@ export function createDeployRouter(
     const updateProjectId: unknown = req.body?.updateProjectId;
     if (updateProjectId !== undefined && (typeof updateProjectId !== "string" || !UUID.test(updateProjectId))) {
       res.status(400).json({ error: "That isn't a project we can update." });
+      return;
+    }
+
+    // An update keeps its links, so a name only matters for a new project.
+    const siteName = !updateProjectId && req.body?.siteName ? validSiteName(req.body.siteName) : undefined;
+    if (siteName === null) {
+      res.status(400).json({ error: BAD_SITE_NAME });
       return;
     }
 
@@ -246,6 +271,14 @@ export function createDeployRouter(
       if (req.session?.vercel && !req.session.vercelOwnerUserId && !hostingRepo.isConfigured()) {
         req.session.vercelOwnerUserId = userId;
         await new Promise<void>((resolve) => req.session.save(() => resolve()));
+      }
+    }
+
+    if (siteName) {
+      const check = await checkSiteName(siteName, { frontend: frontendsOf(plan).length > 0, backend: backendsOf(plan).length > 0 }, { vercel });
+      if (check.free === false) {
+        res.status(409).json({ error: check.problem });
+        return;
       }
     }
 
@@ -329,7 +362,7 @@ export function createDeployRouter(
     const cacheDir = path.join(dataDir, "cache");
     void runDeployment(
       record.id,
-      { projectDir, projectName, plan, cacheDir, envVars: { ...update?.keptEnv, ...envVars }, vercel, target: update?.target },
+      { projectDir, projectName, plan, cacheDir, envVars: { ...update?.keptEnv, ...envVars }, vercel, target: update?.target, ...(siteName ? { siteName } : {}) },
       store,
       initialHistorySaved ? { userId, repo: dashboardRepo, components, hostingRepo } : undefined,
     ).finally(() => {
@@ -493,7 +526,7 @@ const VERCEL_CREDENTIAL_FAILURE =
 /** Runs one deployment, writing everything it learns into the record and Supabase. */
 export async function runDeployment(
   deploymentId: string,
-  options: Pick<DeployAllOptions, "projectDir" | "projectName" | "plan" | "cacheDir" | "envVars" | "vercel" | "target">,
+  options: Pick<DeployAllOptions, "projectDir" | "projectName" | "plan" | "cacheDir" | "envVars" | "vercel" | "target" | "siteName">,
   store: DeploymentStore,
   persistence?: PersistenceContext,
 ): Promise<void> {

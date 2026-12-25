@@ -41,6 +41,8 @@ import {
 } from "../lib/plan";
 import { canDeployTo, hasDeployableFrontend } from "../lib/platforms";
 import type { VercelConnection } from "../lib/vercel";
+import { SiteNameField } from "../components/SiteNameField";
+import { useSiteName } from "../lib/siteName";
 import { PreviousProjectBanner } from "../components/PreviousProjectBanner";
 import type { PreviousProject, UpdateChoice } from "../lib/previousProject";
 
@@ -59,13 +61,17 @@ type Props = {
   checkingPrevious?: boolean;
   updateChoice?: UpdateChoice;
   onChooseUpdate?: (choice: UpdateChoice) => void;
-  onDeploy: (env: Record<string, string>) => void;
+  projectId?: string | null;
+  userId?: string | null;
+  getAccessToken?: () => Promise<string | null>;
+  onDeploy: (env: Record<string, string>, siteName?: string) => void;
   onReset: () => void;
 };
 
 // Applying fixes needs a server endpoint that doesn't exist yet, so the button
 // is only a preview behind VITE_MOCK_UI=true.
 const MOCK_UI = import.meta.env.VITE_MOCK_UI === "true";
+const NO_TOKEN = async () => null;
 
 // One screen, two looks: the same plan picks the "ready" or "needs fixes"
 // layout from readiness.verdict.
@@ -84,6 +90,9 @@ export function ResultsScreen({
   checkingPrevious = false,
   updateChoice = null,
   onChooseUpdate = () => {},
+  projectId = null,
+  userId = null,
+  getAccessToken = NO_TOKEN,
   onDeploy,
   onReset,
 }: Props) {
@@ -95,10 +104,13 @@ export function ResultsScreen({
   const deploy = deployPlanOf(plan, connection.connected, updating ? [] : missingRequired(plan, values));
   const mustChoose = previous !== null && updateChoice === null;
   const asked = settingsToAsk(plan);
+  const site = useSiteName(plan, projectId, userId, connection.connected, getAccessToken);
+  const picksName = !notReady && !updating && !mustChoose && !checkingPrevious; // An update keeps its links.
+  const nameBlocks = picksName && site.blocksDeploy;
 
   const startDeploy = () => {
     const filled = asked.map((name) => [name, values[name] ?? ""] as const).filter(([, value]) => value.trim() !== "");
-    onDeploy(Object.fromEntries(filled));
+    onDeploy(Object.fromEntries(filled), picksName ? site.name : undefined);
   };
 
   const files = analyzedFiles(plan);
@@ -129,7 +141,7 @@ export function ResultsScreen({
               />
             )}
             <Button onClick={onReset}>Analyze another</Button>
-            <Button look="primary" onClick={startDeploy} disabled={!deploy.canDeploy || mustChoose || checkingPrevious} title={deploy.reason ?? (mustChoose ? "Choose whether to update your existing project first." : undefined)}>
+            <Button look="primary" onClick={startDeploy} disabled={!deploy.canDeploy || mustChoose || checkingPrevious || nameBlocks} title={deploy.reason ?? (mustChoose ? "Choose whether to update your existing project first." : nameBlocks ? "Pick a free site name first." : undefined)}>
               {updating ? "Update project" : deploy.label} <Icon name="arrow" size={15} />
             </Button>
           </>
@@ -150,6 +162,7 @@ export function ResultsScreen({
           </p>
         )}
         {previous && !notReady && <PreviousProjectBanner previous={previous} choice={updateChoice} onChoose={onChooseUpdate} />}
+        {picksName && <SiteNameField site={site} />}
         {vercelError && (
           <p
             role="alert"

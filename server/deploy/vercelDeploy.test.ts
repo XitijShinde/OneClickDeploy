@@ -31,7 +31,7 @@ const FRONTEND_URL = "https://site.vercel.app";
 const BACKEND_URL = "https://notes-api.onrender.com";
 
 /** GitHub, Render and Vercel in one fake, so a whole deploy runs offline. */
-function fakeWorld(options: { vercelState?: "READY" | "ERROR"; buildLog?: string[] } = {}) {
+function fakeWorld(options: { projectExists?: boolean; vercelState?: "READY" | "ERROR"; buildLog?: string[] } = {}) {
   const calls: { url: string; method: string; body: any }[] = [];
 
   const fetchImpl: FetchLike = async (url, init) => {
@@ -67,6 +67,7 @@ function fakeWorld(options: { vercelState?: "READY" | "ERROR"; buildLog?: string
         return json({ id: "dpl_1", readyState: state, url: "site-abc123-team.vercel.app", alias: ["site-abc123-team.vercel.app", "site.vercel.app"], errorMessage: state === "ERROR" ? "Command \"npm run build\" exited with 1" : undefined });
       }
       if (url.includes("/v13/deployments")) return json({ id: "dpl_1", url: "site-abc123.vercel.app", readyState: "QUEUED" });
+      if (/\/v9\/projects\//.test(url)) return options.projectExists ? json({ id: "prj_other", name: "notes" }) : json({}, 404);
       return json({}, 200);
     }
 
@@ -77,7 +78,7 @@ function fakeWorld(options: { vercelState?: "READY" | "ERROR"; buildLog?: string
   return { fetchImpl, calls, find };
 }
 
-async function run(plan: Plan, name: string, world: ReturnType<typeof fakeWorld>, extra: { vercel?: Partial<VercelDeployOptions> | null; envVars?: Record<string, string> } = {}) {
+async function run(plan: Plan, name: string, world: ReturnType<typeof fakeWorld>, extra: { vercel?: Partial<VercelDeployOptions> | null; envVars?: Record<string, string>; siteName?: string } = {}) {
   const events: DeployEvent[] = [];
   const logs: LogLine[] = [];
   const stages: FriendlyStage[] = [];
@@ -92,6 +93,7 @@ async function run(plan: Plan, name: string, world: ReturnType<typeof fakeWorld>
       render: { apiKey: "k", ownerId: "tea-1", pollMs: 0, wakeTimeoutMs: 0, fetchImpl: world.fetchImpl },
       vercel: extra.vercel === null ? null : { token: "vercel-secret-token", ownedByServer: true, pollMs: 1, fetchImpl: world.fetchImpl, ...extra.vercel },
       envVars: extra.envVars,
+      siteName: extra.siteName,
       provider: null,
       logPollMs: 5,
     },
@@ -154,6 +156,24 @@ describe("deploying a full-stack project", () => {
     // The backend isn't restarted for a website that doesn't exist.
     expect(world.find(/\/env-vars$/, "PUT")).toHaveLength(0);
     expect(logs.map((line) => line.text).join("\n")).not.toContain("vercel-secret-token");
+  });
+});
+
+describe("using the name the user picked", () => {
+  it("names the website and the backend after it, and says when the host chose another address", async () => {
+    const world = fakeWorld();
+    const { events } = await run(await fullstackPlan(), "fullstack-express", world, { siteName: "notes" });
+    expect(world.find(/\/v1\/services$/)[0].body.name).toBe("notes-api");
+    expect(world.find(/\/v13\/deployments/)[0].body.name).toBe("notes");
+    const live = (role: string) => events.find((event) => event.role === role && event.stage === "live")!.detail;
+    expect(live("backend")).toBe(`Live at ${BACKEND_URL}`);
+    expect(live("frontend")).toContain("notes.vercel.app wasn't available");
+  });
+
+  it("never deploys over a Vercel project that already has the name", async () => {
+    const world = fakeWorld({ projectExists: true });
+    await run(await planFor("html-basic"), "html-basic", world, { siteName: "notes" });
+    expect(world.find(/\/v13\/deployments/)[0].body.name).toMatch(/^notes-[0-9a-f]{6}$/);
   });
 });
 
