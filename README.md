@@ -210,4 +210,4 @@ Issues and pull requests are welcome. Create a branch, add tests for your change
 
 ## Authors
 
-Built as a final-year project by **[Kshitij Shinde](https://github.com/XitijShinde)** and **Rushikesh Patil**.
+Built as a final-year project by **[Kshitij Shinde](https://github.com/XitijShinde)** and **[Rushikesh Patil](https://github.com/rushikeshh-dev)**.
