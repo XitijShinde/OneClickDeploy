@@ -12,6 +12,7 @@ const READS_ENV = /process\.env|import\.meta\.env|os\.getenv|os\.environ|\$PORT/
 
 export const hardcodedPort: Check = {
   id: "hardcoded-port",
+  appliesTo: (context) => context.evidence.apps.some((app) => app.role === "backend"),
   run(context) {
     const findings: Finding[] = [];
 

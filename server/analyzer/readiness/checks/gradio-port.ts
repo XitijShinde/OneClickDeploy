@@ -12,6 +12,7 @@ const LOOK_AHEAD = 6; // Arguments are often spread over the next few lines.
 
 export const gradioPort: Check = {
   id: "gradio-port",
+  appliesTo: (context) => context.evidence.apps.some((app) => app.framework === "Gradio"),
   run(context) {
     const findings: Finding[] = [];
 

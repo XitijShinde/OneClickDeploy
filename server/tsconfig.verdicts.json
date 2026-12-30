@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext", "moduleResolution": "bundler", "jsx": "react-jsx",
+    "types": ["node", "express-session", "vite/client"]
+  },
+  "include": ["analyzer/verdicts.*.ts"],
+  "exclude": ["node_modules", "data"]
+}

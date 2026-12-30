@@ -66,7 +66,7 @@ export const BINARY_EXTENSIONS = new Set([
   ".class", ".jar", ".pt", ".pth", ".h5", ".onnx", ".pkl", ".parquet",
 ]);
 
-const SAFE_ENV_TEMPLATE = /^\.env\.(example|sample|template|dist)$/i;
+const SAFE_ENV_TEMPLATE = /^[\w-]*\.env\.(example|sample|template|dist)$|^(example|sample|template)\.env$/i;
 
 // Database files and dumps hold the project's data: users, emails, password
 // hashes. They may be deployed (an app can need its starting data), but their
@@ -83,6 +83,7 @@ export function isSecretFile(filePath: string): boolean {
   return (
     name === ".env" ||
     name.startsWith(".env.") ||
+    /\.env$/.test(name) || // config.env and the like hold real values too.
     /\.(pem|key|p12|pfx|keystore|jks)$/.test(name) ||
     /^id_(rsa|dsa|ecdsa|ed25519)$/.test(name) ||
     /^(\.npmrc|\.netrc|\.pypirc|credentials\.json|secrets?\.(json|ya?ml|toml))$/.test(name) ||

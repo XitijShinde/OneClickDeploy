@@ -2,6 +2,8 @@ import path from "node:path";
 import type { ProjectType } from "../../shared/plan.js";
 import { isBinary, readCapped, type ScanResult } from "./scan.js";
 import { isPlatformEnvVar, isDataFile } from "./config.js";
+import { findPythonEntry, findUnlistedPythonApp, pythonFiles, type PythonFramework } from "./python.js";
+import { joinServedFrontends } from "./servedFrontend.js";
 
 export type AppCandidate = {
   dir: string;
@@ -17,6 +19,16 @@ export type AppCandidate = {
   apiUrlEnvVar?: string;
   // System packages Render's normal build can't install, so we need Docker.
   heavyPackages?: string[];
+  // Python only: the file that holds the app, for the checks that follow its imports.
+  entryFile?: string;
+  // Frontend only: the folder of the backend that serves this site's built
+  // files. It has no host of its own, and shares the backend's address.
+  servedBy?: string;
+  // Backend only: the framework of the website it serves.
+  serves?: string;
+  // "node --env-file=config.env server", when config.env isn't in the upload.
+  // `handled` is true when the plan starts the server without that file.
+  missingEnvFile?: { name: string; script: string; handled: boolean };
   evidence: string[];
 };
 
@@ -51,7 +63,21 @@ function installCommandFor(dir: string, scan: ScanResult): string {
   return "npm install";
 }
 
-function inspectPackageJson(file: string, scan: ScanResult, evidence: Evidence, packages: Map<string, Record<string, string>>) {
+// Node stops at once if a file named with --env-file isn't there. Those files
+// hold secrets, so they are never uploaded: the host's settings replace them.
+function missingEnvFile(script: string, dir: string, scan: ScanResult): { name: string; command: string | null } | null {
+  const name = script.match(/--env-file[=\s]+["']?([\w./-]+)["']?/)?.[1];
+  if (!name || name.includes("..") || scan.byPath.has(inDir(dir, path.posix.normalize(name)))) return null;
+
+  // Only a plain "node --env-file=x entry" is rewritten. Anything else is reported.
+  const entry = script.match(/^\s*(?:cross-env\s+)?(?:NODE_ENV=\w+\s+)?node\s+(?:--env-file[=\s]+["']?[\w./-]+["']?\s+)+([\w./-]+)\s*$/)?.[1];
+  if (!entry || entry.includes("..")) return { name, command: null };
+  const base = path.posix.normalize(entry);
+  const real = [base, `${base}.js`, `${base}.mjs`, `${base}.cjs`, `${base}/index.js`].find((file) => /\.(js|mjs|cjs)$/.test(file) && scan.byPath.has(inDir(dir, file)));
+  return { name, command: real ? `node ${real}` : null };
+}
+
+function inspectPackageJson(file: string, scan: ScanResult, evidence: Evidence, packages: Map<string, Record<string, string>>, scriptsByDir: Map<string, Record<string, string>>) {
   const dir = dirOf(file);
   let pkg: any;
   try {
@@ -64,6 +90,7 @@ function inspectPackageJson(file: string, scan: ScanResult, evidence: Evidence, 
   const deps: Record<string, string> = { ...pkg.dependencies, ...pkg.devDependencies };
   const scripts: Record<string, string> = pkg.scripts && typeof pkg.scripts === "object" ? pkg.scripts : {};
   packages.set(dir, deps);
+  scriptsByDir.set(dir, scripts);
 
   if (dir === ".") {
     if (typeof pkg.name === "string") evidence.projectName = pkg.name;
@@ -93,7 +120,8 @@ function inspectPackageJson(file: string, scan: ScanResult, evidence: Evidence, 
   if (backend && pkg.dependencies?.[backend]) {
     const entry = [typeof pkg.main === "string" ? pkg.main : "", "server.js", "index.js", "app.js"]
       .find((name) => name && !name.includes("..") && /\.(js|mjs|cjs)$/.test(name) && scan.byPath.has(inDir(dir, path.posix.normalize(name))));
-    const startCommand = scripts.start ? "npm start" : entry ? `node ${path.posix.normalize(entry)}` : null;
+    const envFile = scripts.start ? missingEnvFile(scripts.start, dir, scan) : null;
+    const startCommand = envFile?.command ? envFile.command : scripts.start ? "npm start" : entry ? `node ${path.posix.normalize(entry)}` : null;
     if (!startCommand) evidence.unclearReasons.push(`The ${backend} backend in ${label} has no clear start command.`);
     evidence.apps.push({
       ...base,
@@ -102,6 +130,7 @@ function inspectPackageJson(file: string, scan: ScanResult, evidence: Evidence, 
       framework: BACKEND_LABELS[backend] ?? backend,
       outputDirectory: null,
       startCommand,
+      ...(envFile ? { missingEnvFile: { name: envFile.name, script: scripts.start, handled: envFile.command !== null } } : {}),
       evidence: [`Found "${backend}" in ${file}.`],
     });
   }
@@ -136,19 +165,32 @@ export const HEAVY_PYTHON_PACKAGES: Record<string, string[]> = {
   pycairo: ["libcairo2-dev"],
 };
 
-// "app = Flask(__name__)" means gunicorn must be told app:app, not app:application.
-function appVariable(scan: ScanResult, file: string, framework: string): string | null {
-  const text = readCapped(scan.root, file, SOURCE_BYTES);
-  const pattern =
-    framework === "fastapi"
-      ? /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\w+\.)?FastAPI\s*\(/m
-      : /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\w+\.)?Flask\s*\(/m;
-  const direct = text.match(pattern);
-  if (direct) return direct[1];
+function pythonStartCommand(framework: PythonFramework, { module, variable }: { module: string; variable: string }): string {
+  if (framework === "fastapi") return `uvicorn ${module}:${variable} --host 0.0.0.0 --port $PORT`;
+  // An app factory is called by gunicorn, and the shell needs the brackets quoted.
+  const target = variable.endsWith("()") ? `'${module}:${variable}'` : `${module}:${variable}`;
+  return `gunicorn ${target} --bind 0.0.0.0:$PORT`;
+}
 
-  // The app factory pattern: "def create_app():" returns the app instead.
-  if (/^\s*def\s+create_app\s*\(/m.test(text)) return "create_app()";
-  return null;
+// A Flask or FastAPI app whose author forgot requirements.txt. It is still
+// planned, so the page can say exactly what's missing.
+function inspectUnlistedPython(scan: ScanResult, evidence: Evidence) {
+  const app = findUnlistedPythonApp(scan);
+  const entry = app && findPythonEntry(scan, app.dir, app.framework);
+  if (!app || !entry) return;
+  evidence.apps.push({
+    dir: app.dir,
+    role: "backend",
+    type: "python-backend",
+    framework: app.framework === "fastapi" ? "FastAPI" : "Flask",
+    installCommand: null,
+    buildCommand: null,
+    outputDirectory: null,
+    startCommand: pythonStartCommand(app.framework, entry),
+    runtime: "python",
+    entryFile: entry.file,
+    evidence: [`${entry.file} creates a ${app.framework === "fastapi" ? "FastAPI" : "Flask"} app called "${entry.variable.replace("()", "")}".`],
+  });
 }
 
 function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packages: Map<string, Record<string, string>>) {
@@ -162,7 +204,11 @@ function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packa
   }
   packages.set(dir, { ...packages.get(dir), ...deps });
 
-  const framework = ["django", "fastapi", "flask"].find(has);
+  // The code decides when the list forgot the framework: the missing package is
+  // then reported by a check, instead of the whole app going unnoticed.
+  const framework =
+    ["django", "fastapi", "flask"].find(has) ??
+    (["streamlit", "gradio"].some(has) ? undefined : (["fastapi", "flask"] as const).find((name) => findPythonEntry(scan, dir, name)));
   if (!framework) {
     const ui = ["streamlit", "gradio"].find((name) => has(name) || importsIn(scan, dir, name) !== null);
     if (ui) {
@@ -173,20 +219,10 @@ function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packa
     return;
   }
 
-  const entry = ["main.py", "app.py", "wsgi.py", "server.py"].find((name) => scan.byPath.has(inDir(dir, name)));
-  const module = entry?.replace(".py", "");
-  const variable = entry && framework !== "django" ? appVariable(scan, inDir(dir, entry), framework) : null;
+  const entry = framework === "django" ? null : findPythonEntry(scan, dir, framework as PythonFramework);
   const extra: string[] = [];
 
-  let startCommand: string | null = null;
-  if (framework === "fastapi" && module && variable) {
-    startCommand = `uvicorn ${module}:${variable} --host 0.0.0.0 --port $PORT`;
-  }
-  if (framework === "flask" && module && variable) {
-    // An app factory is called by gunicorn, and the shell needs the brackets quoted.
-    const target = variable.endsWith("()") ? `'${module}:${variable}'` : `${module}:${variable}`;
-    startCommand = `gunicorn ${target} --bind 0.0.0.0:$PORT`;
-  }
+  let startCommand = entry ? pythonStartCommand(framework as PythonFramework, entry) : null;
   if (framework === "django") {
     const wsgi = scan.files.find((f) => f.path.startsWith(dir === "." ? "" : `${dir}/`) && f.path.endsWith("/wsgi.py"));
     if (wsgi) {
@@ -196,12 +232,12 @@ function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packa
   }
   if (!startCommand) {
     evidence.unclearReasons.push(
-      module && !variable
-        ? `The ${framework} backend in ${dir} has no app variable we could find in ${module}.py.`
-        : `The ${framework} backend in ${dir} has no clear entry file.`,
+      framework === "django" || pythonFiles(scan, dir).length === 0
+        ? `The ${framework} backend in ${dir} has no clear entry file.`
+        : `The ${framework} backend in ${dir} has no app variable we could find.`,
     );
-  } else if (variable) {
-    extra.push(`The app variable in ${entry} is "${variable.replace("()", "")}".`);
+  } else if (entry) {
+    extra.push(`The app variable in ${entry.file} is "${entry.variable.replace("()", "")}".`);
   }
 
   const heavyPackages = Object.keys(HEAVY_PYTHON_PACKAGES).filter(has);
@@ -220,7 +256,8 @@ function inspectPython(file: string, scan: ScanResult, evidence: Evidence, packa
     startCommand,
     runtime: heavyPackages.length > 0 ? "docker" : "python",
     heavyPackages: heavyPackages.length > 0 ? heavyPackages : undefined,
-    evidence: [`Found "${framework}" in ${file}.`, ...extra],
+    ...(entry ? { entryFile: entry.file } : {}),
+    evidence: [`Found "${framework}" in ${has(framework) ? file : entry?.file}.`, ...extra],
   });
 }
 
@@ -268,6 +305,7 @@ function inspectPythonUi(
     startCommand,
     runtime: heavyPackages.length > 0 ? "docker" : "python",
     heavyPackages: heavyPackages.length > 0 ? heavyPackages : undefined,
+    ...(entryPath ? { entryFile: entryPath } : {}),
     evidence: [`Found "${ui}" in ${file}.`, ...(entry ? [`The ${label} app starts from ${entryPath}.`] : [])],
   });
 }
@@ -310,11 +348,14 @@ export function apiUrlVarName(names: Iterable<string>): string | null {
   return candidates.sort((a, b) => a.length - b.length)[0] ?? null;
 }
 
+// ".env.example", and named ones such as "config.env.example".
+export const ENV_TEMPLATE = /(^|\/)[\w-]*\.env\.(example|sample|template)$/;
+
 // Every variable named in any .env.example, .env.sample or .env.template, so a
 // project with one per folder (client/ and server/) is read in full.
 // Returns null when the project has no template at all.
 export function envTemplateNames(scan: ScanResult): Set<string> | null {
-  const templates = scan.files.filter((f) => /(^|\/)\.env\.(example|sample|template)$/.test(f.path));
+  const templates = scan.files.filter((f) => ENV_TEMPLATE.test(f.path));
   if (templates.length === 0) return null;
   const names = new Set<string>();
   for (const template of templates) {
@@ -356,7 +397,9 @@ function scanSource(scan: ScanResult, evidence: Evidence) {
       }
     }
 
-    if (owner !== undefined && /https?:\/\/(localhost|127\.0\.0\.1)[:/'"`]/.test(text)) localhostFiles.push(file.path);
+    // A dev proxy in vite.config.js and browser tests never reach a visitor.
+    const shipped = !/\.config\.[cm]?[jt]s$|(^|\/)(cypress|e2e)\//.test(file.path);
+    if (owner !== undefined && shipped && /https?:\/\/(localhost|127\.0\.0\.1)[:/'"`]/.test(text)) localhostFiles.push(file.path);
   }
 
   for (const app of frontends) {
@@ -384,13 +427,17 @@ export function collectEvidence(scan: ScanResult, fallbackName: string): Evidenc
   };
   const packages = new Map<string, Record<string, string>>();
 
+  const scriptsByDir = new Map<string, Record<string, string>>();
+
   const manifests = scan.files.filter((f) => depth(f.path) <= 3).map((f) => f.path);
-  for (const file of manifests.filter((f) => path.posix.basename(f) === "package.json")) inspectPackageJson(file, scan, evidence, packages);
+  for (const file of manifests.filter((f) => path.posix.basename(f) === "package.json")) inspectPackageJson(file, scan, evidence, packages, scriptsByDir);
   for (const file of manifests.filter((f) => /(^|\/)(requirements\.txt|pyproject\.toml)$/.test(f))) {
     const dir = dirOf(file);
     if (file.endsWith("pyproject.toml") && scan.byPath.has(inDir(dir, "requirements.txt"))) continue;
     inspectPython(file, scan, evidence, packages);
   }
+  if (!evidence.apps.some((app) => app.role === "backend")) inspectUnlistedPython(scan, evidence);
+  joinServedFrontends(scan, evidence, scriptsByDir);
 
   if (evidence.apps.length === 0) {
     const pages = scan.files
@@ -420,7 +467,7 @@ export function collectEvidence(scan: ScanResult, fallbackName: string): Evidenc
   if (count("frontend") > 1) evidence.unclearReasons.push("The project has more than one frontend.");
   if (count("backend") > 1) evidence.unclearReasons.push("The project has more than one backend.");
 
-  const dirs = evidence.apps.map((app) => app.dir);
+  const dirs = evidence.apps.filter((app) => !app.servedBy).map((app) => app.dir);
   const shared = dirs.find((dir, index) => dirs.indexOf(dir) !== index);
   if (shared && !evidence.apps.some((app) => app.type === "nextjs")) {
     evidence.unclearReasons.push(`The frontend and backend share ${shared === "." ? "the project root" : shared}, so they may need to deploy together.`);
@@ -440,7 +487,7 @@ export function selectKeyFiles(scan: ScanResult): string[] {
     if (name === "package.json") return 0;
     if (["requirements.txt", "pyproject.toml", "render.yaml", "vercel.json", "dockerfile", "procfile"].includes(name)) return 1;
     if (/^vite\.config\./.test(name) || /^next\.config\./.test(name) || name === "schema.prisma") return 2;
-    if (/^\.env\.(example|sample|template)$/.test(name)) return 2;
+    if (ENV_TEMPLATE.test(name)) return 2;
     if (/^(server|app|main|index|manage|wsgi)\.(js|mjs|cjs|ts|py)$/.test(name)) return 3;
     if (name === "readme.md") return 4;
     return 99;

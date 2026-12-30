@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "tsx watch --env-file-if-exists=../.env index.ts",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.verdicts.json",
     "analyze": "tsx --env-file-if-exists=../.env analyze-cli.ts",
     "push-test": "tsx --env-file-if-exists=../.env push-test-cli.ts",
     "render-test": "tsx --env-file-if-exists=../.env render-test-cli.ts",

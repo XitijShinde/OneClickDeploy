@@ -17,6 +17,7 @@ function packageNameOf(source: string): string | null {
 
 export const missingDependency: Check = {
   id: "missing-dependency",
+  appliesTo: (context) => context.packages.length > 0,
   run(context) {
     const findings: Finding[] = [];
     const reported = new Set<string>();

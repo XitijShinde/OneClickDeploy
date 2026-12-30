@@ -305,7 +305,7 @@ export function useDeployment(
       if (!projectId) return;
       const token = await getAccessToken();
       if (!token) {
-        setState({ ...EMPTY, phase: "failed", error: "Please sign in before deploying." });
+        setState({ ...EMPTY, error: "Please sign in before deploying." });
         return;
       }
 
@@ -329,7 +329,7 @@ export function useDeployment(
         };
 
         if (!response.ok || !data.deploymentId) {
-          setState({ ...EMPTY, phase: "failed", error: data.error ?? "We couldn't start the deployment." });
+          setState({ ...EMPTY, error: data.error ?? "We couldn't start the deployment." });
           return;
         }
         setUrlDeployment(data.deploymentId);
@@ -342,7 +342,7 @@ export function useDeployment(
           }));
         }
       } catch {
-        setState({ ...EMPTY, phase: "failed", error: "We couldn't reach the server to start the deployment." });
+        setState({ ...EMPTY, error: "We couldn't reach the server to start the deployment." });
       }
     },
     [projectId, getAccessToken, listen],

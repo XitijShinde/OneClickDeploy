@@ -123,12 +123,12 @@ export async function analyzeProjectInDetail(options: AnalyzeOptions): Promise<A
 
   // Deploy readiness: deterministic checks over the uploaded code, no tokens.
   step({ stage: "readiness", status: "running" });
-  const readiness = runReadiness(scan, evidence);
+  const readiness = runReadiness(scan, evidence, CHECKS, decision.services);
   const counts = countBySeverity(readiness.findings);
   step({
     stage: "readiness",
     status: "done",
-    detail: `Ran ${CHECKS.length} checks: ${counts.blockers} blocker${counts.blockers === 1 ? "" : "s"}, ${counts.warnings} warning${counts.warnings === 1 ? "" : "s"}`,
+    detail: `Ran ${(readiness.checks ?? []).filter((check) => check.status !== "not_applicable").length} checks: ${counts.blockers} blocker${counts.blockers === 1 ? "" : "s"}, ${counts.warnings} warning${counts.warnings === 1 ? "" : "s"}`,
   });
 
   // Every upload gets the rules explanation, which costs no tokens.

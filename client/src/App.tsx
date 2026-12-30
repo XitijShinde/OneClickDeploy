@@ -259,6 +259,8 @@ function DeployWorkspace() {
               projectId={projectId}
               userId={user?.id ?? null}
               getAccessToken={getAccessToken}
+              starting={deployment.phase === "starting"}
+              deployError={deployment.error}
               onDeploy={handleDeploy}
               onReset={startOver}
             />

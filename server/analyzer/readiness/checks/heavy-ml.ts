@@ -46,6 +46,7 @@ export function requirementName(line: string): string | null {
 
 export const heavyMl: Check = {
   id: "heavy-ml",
+  appliesTo: (context) => context.files.some((file) => REQUIREMENTS.test(file.path)),
   run(context) {
     const findings: Finding[] = [];
     const reported = new Set<string>();

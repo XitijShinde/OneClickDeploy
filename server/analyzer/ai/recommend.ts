@@ -76,6 +76,18 @@ Summarize this project and choose where to deploy it. Call ${SUBMIT_TOOL}, or ca
 // from render.yaml) only ever come from the rules.
 const PYTHON_COMMAND = /\b(pip|python3?|gunicorn|uvicorn|streamlit|flask)\b/;
 
+// An AI often writes "" where the format wants null, for "there isn't one".
+function withoutBlanks(service: Service): Service {
+  const clean = (value: string | null) => (value?.trim() ? value : null);
+  return {
+    ...service,
+    installCommand: clean(service.installCommand),
+    buildCommand: clean(service.buildCommand),
+    outputDirectory: clean(service.outputDirectory),
+    startCommand: clean(service.startCommand),
+  };
+}
+
 export function fromAi(service: Service): Service {
   const { dockerfile, dockerfilePath, fixedEnv, healthCheckPath, runtime, ...plain } = service;
   if (plain.role !== "backend") return plain;
@@ -120,12 +132,13 @@ export async function askAi(
         result.problems.push("The AI's answer didn't match the plan format.");
         return result;
       }
-      const problems = parsed.data.services.flatMap((service) => validateService(service, scan));
+      const services = parsed.data.services.map(withoutBlanks);
+      const problems = services.flatMap((service) => validateService(service, scan));
       if (problems.length > 0) {
         result.problems.push(...problems);
         return result;
       }
-      result.submission = { ...parsed.data, services: parsed.data.services.map(fromAi) };
+      result.submission = { ...parsed.data, services: services.map(fromAi) };
       return result;
     }
 

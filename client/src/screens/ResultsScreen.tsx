@@ -17,12 +17,13 @@ import {
   type Tab,
 } from "../components/ui";
 import type { Analysis } from "../lib/analysis";
-import { CHECK_NAMES, TOTAL_CHECKS, passedChecks } from "../lib/checks";
+import { CHECK_NAMES, checkSummary } from "../lib/checks";
 import {
   PLATFORM_NAMES,
   ROLE_NAMES,
   analyzedFiles,
   automaticSettings,
+  badgeFor,
   blockersOf,
   countLine,
   deployPlanOf,
@@ -64,6 +65,8 @@ type Props = {
   projectId?: string | null;
   userId?: string | null;
   getAccessToken?: () => Promise<string | null>;
+  starting?: boolean; // Deploy was clicked and the server is checking it.
+  deployError?: string | null; // Why the server refused to start.
   onDeploy: (env: Record<string, string>, siteName?: string) => void;
   onReset: () => void;
 };
@@ -93,12 +96,14 @@ export function ResultsScreen({
   projectId = null,
   userId = null,
   getAccessToken = NO_TOKEN,
+  starting = false,
+  deployError = null,
   onDeploy,
   onReset,
 }: Props) {
   const [values, setValues] = useState<Record<string, string>>({});
   const findings = plan.readiness?.findings ?? [];
-  const notReady = plan.readiness?.verdict === "not_ready";
+  const notReady = plan.readiness?.verdict === "not_ready" || !plan.supported;
   const updating = previous !== null && updateChoice === "update";
   // An update keeps saved settings, so blanks are fine; the server checks them.
   const deploy = deployPlanOf(plan, connection.connected, updating ? [] : missingRequired(plan, values));
@@ -108,7 +113,13 @@ export function ResultsScreen({
   const picksName = !notReady && !updating && !mustChoose && !checkingPrevious; // An update keeps its links.
   const nameBlocks = picksName && site.blocksDeploy;
 
+  // The one answer the button and the badge both use.
+  const waitingFor =
+    deploy.reason ?? (mustChoose ? "Choose whether to update your existing project first." : nameBlocks ? "Pick a free site name first." : checkingPrevious ? "Checking your earlier projects." : undefined);
+  const canDeploy = !waitingFor;
+
   const startDeploy = () => {
+    if (!canDeploy || starting) return;
     const filled = asked.map((name) => [name, values[name] ?? ""] as const).filter(([, value]) => value.trim() !== "");
     onDeploy(Object.fromEntries(filled), picksName ? site.name : undefined);
   };
@@ -141,14 +152,19 @@ export function ResultsScreen({
               />
             )}
             <Button onClick={onReset}>Analyze another</Button>
-            <Button look="primary" onClick={startDeploy} disabled={!deploy.canDeploy || mustChoose || checkingPrevious || nameBlocks} title={deploy.reason ?? (mustChoose ? "Choose whether to update your existing project first." : nameBlocks ? "Pick a free site name first." : undefined)}>
-              {updating ? "Update project" : deploy.label} <Icon name="arrow" size={15} />
+            <Button look="primary" onClick={startDeploy} disabled={!canDeploy || starting} title={waitingFor}>
+              {starting ? "Starting…" : updating ? "Update project" : deploy.label} <Icon name="arrow" size={15} />
             </Button>
           </>
         }
       />
 
       <main className="mx-auto flex w-full max-w-[1320px] min-h-0 flex-1 flex-col gap-4 px-8 pb-8">
+        {deployError && (
+          <p role="alert" className="rounded-row border border-bad-line bg-bad-bg px-4 py-2.5 text-sm text-bad-text">
+            The deploy didn't start. {deployError}
+          </p>
+        )}
         {resumedAfterLogin && (
           <p
             role="status"
@@ -200,9 +216,9 @@ export function ResultsScreen({
         ) : (
           <>
             <div className="grid shrink-0 gap-4 lg:grid-cols-3">
-              <VerdictCard plan={plan} summary={analysis.summary} />
+              <VerdictCard plan={plan} summary={analysis.summary} badge={badgeFor(plan, canDeploy)} />
               <WhereCard plan={plan} />
-              <ChecksCard findings={findings} />
+              <ChecksCard plan={plan} findings={findings} />
             </div>
             <Card className="flex min-h-[220px] flex-1 flex-col overflow-hidden">
               <DetailTabs plan={plan} asked={asked} values={values} onChange={setValues} aside={`About ${estimateMinutes(deploy)} min · free plans`} />
@@ -216,10 +232,9 @@ export function ResultsScreen({
 
 // --- Ready -----------------------------------------------------------------
 
-function VerdictCard({ plan, summary }: { plan: Plan; summary: string }) {
+function VerdictCard({ plan, summary, badge }: { plan: Plan; summary: string; badge: string }) {
   const readiness = plan.readiness;
   const score = readiness?.score ?? 100;
-  const warnings = readiness ? warningsOf(readiness.findings).length : 0;
   const stack = (plan.explanation?.stack ?? []).flatMap((group) => group.items).slice(0, 5);
 
   return (
@@ -227,9 +242,9 @@ function VerdictCard({ plan, summary }: { plan: Plan; summary: string }) {
       <div className="flex items-center gap-5">
         <ScoreRing score={score} />
         <div>
-          <Chip tone="ink">{warnings > 0 ? "Ready, with warnings" : "Ready to deploy"}</Chip>
+          <Chip tone="ink">{badge}</Chip>
           <p className="mt-2 text-sm text-ink-muted">{readiness ? countLine(readiness.findings) : "No checks ran"}</p>
-          {plan.aiProfile && <p className="mt-1 text-sm font-medium text-accent">{plan.aiProfile.label}</p>}
+          {plan.aiProfile && <p className="mt-1 text-sm font-medium text-ink">{plan.aiProfile.label}</p>}
         </div>
       </div>
       <p className="mt-5 line-clamp-4 text-[21px] leading-snug font-medium tracking-tight">
@@ -289,22 +304,26 @@ function WhereCard({ plan }: { plan: Plan }) {
           <span className="flex-1">
             A {plan.databaseType === "postgres" ? "Postgres" : ""} database. Neon isn't automatic yet, so add <span className="font-mono">DATABASE_URL</span> in Env variables.
           </span>
+        ) : plan.databaseType === "mongodb" || plan.databaseType === "mysql" ? (
+          <span className="flex-1">
+            Uses {plan.databaseType === "mongodb" ? "MongoDB" : "MySQL"}. We don't create it, so add its address in Env variables.
+          </span>
         ) : (
-          <span>No database found, nothing to create</span>
+          <span>{plan.databaseType === "sqlite" ? "SQLite keeps its data in a file, nothing to create" : "No database found, nothing to create"}</span>
         )}
       </div>
     </Card>
   );
 }
 
-function ChecksCard({ findings }: { findings: Finding[] }) {
+function ChecksCard({ plan, findings }: { plan: Plan; findings: Finding[] }) {
   const warnings = warningsOf(findings);
-  const passed = passedChecks(findings);
+  const { passed, total } = checkSummary(plan.readiness);
   const shownPassed = passed.slice(0, warnings.length > 0 ? 4 : 6);
 
   return (
     <Card className="flex flex-col p-6">
-      <CardTitle aside={`${passed.length} / ${TOTAL_CHECKS} passed`}>Deploy checks</CardTitle>
+      <CardTitle aside={`${passed.length} / ${total} passed`}>Deploy checks</CardTitle>
       {warnings[0] && (
         <div className="mt-4 rounded-row border border-warn-line bg-warn-bg p-4">
           <div className="flex items-start justify-between gap-3">
@@ -496,7 +515,7 @@ function DetailTabs({
                   <span className="font-mono">{key}</span>
                   <Chip tone="ok">auto</Chip>
                   <span className="text-muted">
-                    Set to <span className="font-mono">{value}</span>, from render.yaml.
+                    Set to <span className="font-mono">{value}</span> for you.
                   </span>
                 </li>
               ))}
@@ -544,10 +563,10 @@ const inWords = (count: number) => WORDS[count] ?? String(count);
 function NeedsFixes({ plan, findings }: { plan: Plan; findings: Finding[] }) {
   const blockers = blockersOf(findings);
   const warnings = warningsOf(findings);
-  const passed = passedChecks(findings).length;
+  const passed = checkSummary(plan.readiness).passed.length;
   const [open, setOpen] = useState(0);
   const allAuto = blockers.length > 0 && blockers.every((finding) => finding.autoFixable);
-  const allFixes = blockers.map((finding, index) => `${index + 1}. ${finding.title}${finding.file ? ` (${where(finding)})` : ""}\n   ${finding.fix}`).join("\n\n");
+  const allFixes = blockers.map((finding, index) => `${index + 1}. ${finding.title}${finding.file ? ` (${where(finding)})` : ""}\n   ${finding.fix}${finding.checkId === "frontend-api-url" && finding.evidence ? `\n${finding.evidence}` : ""}${finding.suggestedFile ? `\n\n${finding.suggestedFile.path}:\n${finding.suggestedFile.content.trimEnd()}` : ""}`).join("\n\n");
   const [mockNote, setMockNote] = useState(false);
 
   return (
@@ -610,6 +629,14 @@ function NeedsFixes({ plan, findings }: { plan: Plan; findings: Finding[] }) {
                 {finding.plainExplanation && <p className="text-sm text-muted">{finding.plainExplanation}</p>}
                 {/* Adapted: a finding has the offending line (evidence) and the fix as prose, not a before/after pair. */}
                 <DiffBlock before={finding.evidence} note={`Fix: ${finding.fix}`} />
+                {finding.suggestedFile && (
+                  <div>
+                    <p className="mb-2 text-sm text-muted">
+                      Suggested <span className="font-mono">{finding.suggestedFile.path}</span>
+                    </p>
+                    <CodeBlock lines={finding.suggestedFile.content.trimEnd().split("\n").map((text) => ({ text }))} copy />
+                  </div>
+                )}
               </div>
             </Collapsible>
           ))}

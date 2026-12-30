@@ -82,7 +82,10 @@ describe("the event order", () => {
     ]);
     expect(steps.find((step) => step.stage === "scan" && step.status === "done")?.detail).toMatch(/Found \d+ files/);
     expect(steps.find((step) => step.stage === "detect" && step.status === "done")?.detail).toContain("React (Vite) frontend");
-    expect(steps.find((step) => step.stage === "readiness" && step.status === "done")?.detail).toBe(`Ran ${CHECKS.length} checks: 1 blocker, 0 warnings`);
+    // Python checks don't apply to a React app, so they aren't counted as run.
+    const relevant = plan!.readiness!.checks!.filter((check) => check.id !== "deploy-target" && check.status !== "not_applicable");
+    expect(relevant.length).toBeLessThan(CHECKS.length);
+    expect(steps.find((step) => step.stage === "readiness" && step.status === "done")?.detail).toBe(`Ran ${relevant.length} checks: 1 blocker, 0 warnings`);
 
     expect(text).toBe("This is a React app. It builds with Vite.");
     expect(plan?.explanation?.plainSummary).toBe("This is a React app. It builds with Vite.");

@@ -5,6 +5,7 @@ import type { DeployEvent, Deployment, Plan } from "../../shared/plan.js";
 import { deletionCoordinator, type UserDeletionCoordinator } from "../auth/deletionLock.js";
 import { createRequireAuth, type AuthMiddlewareOptions } from "../auth/middleware.js";
 import { analyzeProject } from "../analyzer/analyze.js";
+import { readSavedPlan } from "../analyzer/savedPlan.js";
 import {
   createSupabaseHostingAccountsRepository,
   type HostingAccountsRepository,
@@ -133,6 +134,16 @@ export function missingRequiredEnv(plan: Plan, env: Record<string, string>): str
   return (plan.mustSetEnvVars ?? []).filter((name) => !env[name]?.trim());
 }
 
+/** Why this plan can't be deployed, naming the first blocker, or null when it can. */
+export function deployRefusal(plan: Plan): string | null {
+  const blockers = (plan.readiness?.findings ?? []).filter((finding) => finding.severity === "blocker");
+  if (blockers.length > 0) {
+    const more = blockers.length > 1 ? ` There ${blockers.length === 2 ? "is 1 more" : `are ${blockers.length - 1} more`} to fix too.` : "";
+    return `Fix this first, then deploy: ${blockers[0].title}.${more}`;
+  }
+  return plan.supported ? null : "We couldn't work out how to deploy this project, so Deploy is turned off.";
+}
+
 export function createDeployRouter(
   dataDir: string,
   store: DeploymentStore = createDeploymentStore(dataDir),
@@ -239,19 +250,17 @@ export function createDeployRouter(
     const projectDir = path.join(projectsDir, id, "src");
 
     // The plan is worked out here, never taken from the request, because it
-    // decides which commands run.
-    const plan = await analyzeProject({
+    // decides which commands run. The one the results page showed is used again,
+    // so the two can't disagree.
+    const plan = readSavedPlan(path.join(projectsDir, id)) ?? await analyzeProject({
       projectDir,
       projectName: meta.name,
       withheldSecretFiles: meta.withheldSecretFiles,
     });
 
-    if (!plan.supported) {
-      res.status(400).json({ error: "We can't deploy every part of this project yet, so Deploy is turned off." });
-      return;
-    }
-    if (plan.readiness?.verdict === "not_ready") {
-      res.status(400).json({ error: "Fix the blockers listed in the readiness card first, then deploy." });
+    const refused = deployRefusal(plan);
+    if (refused) {
+      res.status(400).json({ error: refused });
       return;
     }
 

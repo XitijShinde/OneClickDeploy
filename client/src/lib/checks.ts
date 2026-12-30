@@ -1,12 +1,12 @@
-import type { Finding } from "../../../shared/plan";
+import type { Readiness } from "../../../shared/plan";
 
-// The server's 19 readiness checks (server/analyzer/readiness/checks/index.ts),
+// The server's readiness checks (server/analyzer/readiness/checks/index.ts),
 // named for a beginner. A check with no finding passed. Keep this list in step
 // with the server: a new server check only shows here once it is added.
 export const CHECK_NAMES: Record<string, string> = {
   "hardcoded-localhost": "No hardcoded localhost links",
   "hardcoded-port": "Server listens on $PORT",
-  "missing-dependency": "Every import is in package.json",
+  "missing-dependency": "Every npm import is in package.json",
   "cors-localhost": "CORS isn't pinned to localhost",
   "import-case": "Import names match file names",
   "build-script": "Build script and output folder found",
@@ -23,11 +23,26 @@ export const CHECK_NAMES: Record<string, string> = {
   "vector-store-disk": "Search index isn't lost on restart",
   "gradio-port": "Gradio listens on the right port",
   "database-file": "No database data copied to the server",
+  "python-requirements": "requirements.txt is there",
+  "python-imports": "Every import is in requirements.txt",
+  "python-app": "Found the app to start",
+  "python-model-files": "Model files are in the zip",
+  "python-model-version": "The saved model will open",
+  "env-file": "Starts without a private settings file",
+  "deploy-target": "We know where to deploy it",
 };
 
-export function passedChecks(findings: Finding[]): string[] {
-  const failing = new Set(findings.filter((finding) => finding.severity !== "info").map((finding) => finding.checkId));
-  return Object.keys(CHECK_NAMES).filter((id) => !failing.has(id));
-}
+export type CheckSummary = { passed: string[]; total: number };
 
-export const TOTAL_CHECKS = Object.keys(CHECK_NAMES).length;
+/** The checks that passed, out of those that apply. A check with nothing to
+ *  look at, such as package.json on a Python project, is in neither number. */
+export function checkSummary(readiness: Readiness | undefined): CheckSummary {
+  if (readiness?.checks) {
+    const ran = readiness.checks.filter((check) => check.status !== "not_applicable" && check.id in CHECK_NAMES);
+    return { passed: ran.filter((check) => check.status === "pass").map((check) => check.id), total: ran.length };
+  }
+  // A plan saved before checks had a status: only what failed is known.
+  const failing = new Set((readiness?.findings ?? []).filter((finding) => finding.severity !== "info").map((finding) => finding.checkId));
+  const original = Object.keys(CHECK_NAMES).slice(0, 19);
+  return { passed: original.filter((id) => !failing.has(id)), total: original.length };
+}

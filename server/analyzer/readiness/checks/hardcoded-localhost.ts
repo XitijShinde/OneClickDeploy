@@ -1,4 +1,5 @@
 import { LIMITS } from "../../config.js";
+import { ENV_TEMPLATE } from "../../evidence.js";
 import { isCommentLine } from "../context.js";
 import type { Check, Finding, SourceFile } from "../types.js";
 
@@ -22,7 +23,7 @@ const CONFIG_FILE = /(^|\/)[\w.-]*\.config\.[cm]?[jt]s$/;
 // Tests and docs never run in production.
 const NOT_SHIPPED = /(^|\/)(tests?|__tests__|__mocks__|spec|e2e|cypress|docs?)\/|\.(test|spec)\.[\w]+$/;
 
-const EXAMPLE_ENV = /(^|\/)\.env\.(example|sample|template)$/;
+const EXAMPLE_ENV = ENV_TEMPLATE;
 
 // `import.meta.env.X || "http://localhost..."`, also with ?? and process.env.
 const JS_FALLBACK =
@@ -83,6 +84,7 @@ function exampleFinding(file: SourceFile, line: string, index: number): Finding 
 
 export const hardcodedLocalhost: Check = {
   id: "hardcoded-localhost",
+  appliesTo: (context) => context.evidence.apps.some((app) => app.role === "frontend"),
   run(context) {
     const findings: Finding[] = [];
     const frontendFiles = context.files.filter((file) => file.role === "frontend");

@@ -9,7 +9,10 @@ export type Screen = "upload" | "analyzing" | "results" | "deploying" | "live";
 
 export function screenOf(analysis: Analysis, deployment: DeploymentState): Screen {
   if (deployment.phase === "live") return "live";
-  if (deployment.phase !== "idle") return "deploying";
+  // The server is still checking the request, so nothing is deploying yet. If it
+  // says no, the user is still beside the button and the reason.
+  const onlyAsked = deployment.phase === "starting" && deployment.deploymentId === null;
+  if (deployment.phase !== "idle" && !(onlyAsked && analysis.phase === "done")) return "deploying";
   if (analysis.phase === "uploading" || analysis.phase === "streaming" || analysis.phase === "error") return "analyzing";
   if (analysis.phase === "done") return "results";
   return "upload";

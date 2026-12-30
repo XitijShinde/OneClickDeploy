@@ -197,12 +197,14 @@ export function blueprintFor(plan: Pick<Plan, "projectName" | "services" | "requ
 
   const fixed = backend.fixedEnv ?? [];
   const generated = new Set(plan.generatedEnvVars ?? []);
+  // With no website of its own, the backend builds the site and needs these too.
+  const separateWebsite = plan.services.some((service) => service.role === "frontend");
   const frontendOnly = /^(VITE_|NEXT_PUBLIC_|REACT_APP_|PUBLIC_)/;
 
   const envVars = [
     ...fixed.map(({ key, value }) => ({ key, value })),
     ...plan.requiredEnvVars
-      .filter((key) => !frontendOnly.test(key) && !fixed.some((item) => item.key === key))
+      .filter((key) => !(separateWebsite && frontendOnly.test(key)) && !fixed.some((item) => item.key === key))
       .map((key) => (generated.has(key) ? { key, generateValue: true } : { key, sync: false })),
   ];
 

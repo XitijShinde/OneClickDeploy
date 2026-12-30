@@ -44,6 +44,7 @@ function prefixProblem(reference: EnvRef, prefix: string, framework: string): Pi
 
 export const envVars: Check = {
   id: "env-vars",
+  appliesTo: (context) => context.envRefs.length > 0 && context.evidence.apps.some((app) => app.role === "frontend"),
   run(context) {
     const findings: Finding[] = [];
     const byPath = new Map(context.files.map((file) => [file.path, file]));

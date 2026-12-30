@@ -94,9 +94,11 @@ const PUBLIC_ENV = /^(VITE_|NEXT_PUBLIC_|REACT_APP_|PUBLIC_)/;
 export function splitEnvVars(plan: Plan, envVars: Record<string, string> = {}) {
   const entries = Object.entries(envVars);
   const hasBackend = backendsOf(plan).length > 0;
+  // A backend that builds its own website needs the public settings as well.
+  const hasFrontend = frontendsOf(plan).length > 0;
   return {
     frontend: Object.fromEntries(entries.filter(([key]) => !hasBackend || PUBLIC_ENV.test(key))),
-    backend: Object.fromEntries(entries.filter(([key]) => !PUBLIC_ENV.test(key))),
+    backend: Object.fromEntries(entries.filter(([key]) => !hasFrontend || !PUBLIC_ENV.test(key))),
   };
 }
 

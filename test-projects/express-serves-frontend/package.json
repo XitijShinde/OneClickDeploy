@@ -1,0 +1,9 @@
+{
+  "name": "express-serves-frontend",
+  "type": "module",
+  "scripts": {
+    "build": "npm install && npm install --prefix frontend && npm run build --prefix frontend",
+    "start": "NODE_ENV=production node backend/server.js"
+  },
+  "dependencies": { "express": "^4.19.2", "mongoose": "^8.5.1" }
+}

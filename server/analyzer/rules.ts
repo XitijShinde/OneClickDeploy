@@ -4,6 +4,8 @@ import { blueprintFor, readBlueprint, type Blueprint } from "./blueprint.js";
 import { enabledPlatforms } from "./config.js";
 import { DOCKERFILE_PATH, generateDockerfile } from "./dockerfile.js";
 import type { AppCandidate, Evidence } from "./evidence.js";
+import { pythonVersionFor } from "./python.js";
+import { buildVerdict } from "./readiness/verdict.js";
 import type { ScanResult } from "./scan.js";
 
 export type PlanInput = {
@@ -45,8 +47,10 @@ function toService(app: AppCandidate): Service {
 }
 
 export function decideWithRules(evidence: Evidence, fileCount: number) {
-  const services = evidence.apps.map(toService);
-  const frontend = evidence.apps.find((app) => app.role === "frontend");
+  // A website the backend serves needs no host of its own.
+  const services = evidence.apps.filter((app) => !app.servedBy).map(toService);
+  const website = evidence.apps.find((app) => app.role === "frontend");
+  const frontend = website?.servedBy ? undefined : website;
   const backend = evidence.apps.find((app) => app.role === "backend");
   const reasons: string[] = [];
   const alternatives: Plan["recommendation"]["alternatives"] = [];
@@ -65,6 +69,7 @@ export function decideWithRules(evidence: Evidence, fileCount: number) {
 
   if (backend) {
     reasons.push(`Render fits a long-running ${backend.framework} server.`);
+    if (backend.serves) reasons.push(`The ${backend.framework} server also serves the built ${backend.serves} site, so both share one address and nothing goes to Vercel.`);
     services.sort((a, b) => Number(b.role === "frontend") - Number(a.role === "frontend"));
   }
 
@@ -89,9 +94,9 @@ export function decideWithRules(evidence: Evidence, fileCount: number) {
     warnings.push(`The frontend calls localhost, which won't work once deployed. Check ${evidence.localhostFiles.join(", ")}.`);
   }
 
-  const projectType: ProjectType = frontend && backend ? "fullstack" : (evidence.apps[0]?.type ?? "unknown");
+  const projectType: ProjectType = website && backend ? "fullstack" : (evidence.apps[0]?.type ?? "unknown");
   const parts = [
-    frontend && `${article(frontend.framework)} ${frontend.framework} frontend${frontend.dir === "." ? "" : ` in ${frontend.dir}/`}`,
+    website && `${article(website.framework)} ${website.framework} frontend${website.dir === "." ? "" : ` in ${website.dir}/`}`,
     backend && `${article(backend.framework)} ${backend.framework} backend${backend.dir === "." ? "" : ` in ${backend.dir}/`}`,
     evidence.database && evidence.database !== "unknown" && `a ${DATABASE_NAMES[evidence.database]} database`,
   ].filter(Boolean);
@@ -145,7 +150,7 @@ export function applyBlueprint(services: Service[], blueprint: Blueprint | null)
 // The settings a backend reads to reach its database, such as DATABASE_URL,
 // MONGO_URI or DB_PASSWORD. Public names never count: a website can't hold one.
 const DATABASE_SETTING =
-  /^(?!VITE_|NEXT_PUBLIC_|REACT_APP_|PUBLIC_)(?:[A-Z0-9]+_)*(DATABASE|DB|MONGO|MONGODB|POSTGRES|POSTGRESQL|PG|MYSQL|SQLALCHEMY_DATABASE)_(URL|URI|CONNECTION_STRING|CONN_STRING|DSN|HOST|USER|USERNAME|PASSWORD|PASS|NAME)$/;
+  /^(?!VITE_|NEXT_PUBLIC_|REACT_APP_|PUBLIC_)(?:[A-Z0-9]+_)*(DATABASE|DB|MONGO|MONGODB|ATLAS|POSTGRES|POSTGRESQL|PG|MYSQL|SQLALCHEMY_DATABASE)_(URL|URI|CONNECTION_STRING|CONN_STRING|DSN|HOST|USER|USERNAME|PASSWORD|PASS|NAME)$/;
 
 /**
  * Database settings that must be typed before Deploy. Only for a database
@@ -156,6 +161,49 @@ export function databaseSettings(database: Evidence["database"], envVars: string
   return envVars.filter((name) => DATABASE_SETTING.test(name));
 }
 
+// Render's default Python moves to the newest release, which older pinned
+// packages have no ready-made build for. So every Python backend asks for a
+// version its packages support, unless the project already chose one.
+function withPythonVersion(service: Service, scan: ScanResult): Service {
+  if (service.role !== "backend" || service.runtime !== "python") return service;
+  if (service.fixedEnv?.some((item) => item.key === "PYTHON_VERSION")) return service;
+  const version = pythonVersionFor(scan, service.rootDirectory);
+  if (!version) return service;
+  return { ...service, fixedEnv: [...(service.fixedEnv ?? []).slice(0, 19), { key: "PYTHON_VERSION", value: version }] };
+}
+
+/** Why there's nothing to deploy, in one specific sentence. */
+function whyNotDeployable(evidence: Evidence, unavailable: string[], hasTarget: boolean): string {
+  if (unavailable.length > 0) return `Deploying to ${unavailable.map((name) => PLATFORM_NAMES[name as "vercel"] ?? name).join(" and ")} is switched off on this site.`;
+  const reason = evidence.unclearReasons.find((line) => line !== "No deployable app was found by the rules.");
+  if (reason) return reason;
+  return hasTarget ? "We couldn't work out reliably how this project starts." : "We couldn't find a website or a server to run in this project.";
+}
+
+// The score, the badge and the Deploy button all read readiness, so a project
+// we can't deploy must be a blocker there. Otherwise the page says "Ready to
+// deploy, 100" beside a button that is off.
+function withDeployTarget(readiness: Readiness | undefined, supported: boolean, why: string): Readiness | undefined {
+  if (!readiness) return undefined;
+  const checks = readiness.checks && [...readiness.checks, { id: "deploy-target", status: supported ? ("pass" as const) : ("fail" as const) }];
+  if (supported) return { ...readiness, ...(checks ? { checks } : {}) };
+  // More specific blockers come first, so the page names those first.
+  const blockers = readiness.findings.filter((finding) => finding.severity === "blocker");
+  const findings = [
+    ...blockers,
+    {
+      checkId: "deploy-target",
+      severity: "blocker" as const,
+      title: `We can't deploy this yet: ${why[0].toLowerCase() === "w" ? why[0].toLowerCase() + why.slice(1) : why}`.replace(/\.$/, "").slice(0, 300),
+      fix: "Make sure the zip holds the whole project, with a package.json or requirements.txt, and one clear file that starts it. Then upload it again.",
+      autoFixable: false,
+      plainExplanation: "A host needs to know what to build and what to start. We couldn't work that out for this project, so Deploy stays off.",
+    },
+    ...readiness.findings.filter((finding) => finding.severity !== "blocker"),
+  ].slice(0, 50);
+  return { ...buildVerdict(findings), findings, ...(checks ? { checks } : {}) };
+}
+
 // The single place where a final plan is built, for both rules and Claude.
 export function buildPlan(input: PlanInput, evidence: Evidence, withheldSecretFiles: string[], scan: ScanResult): Plan {
   const warnings = [...input.warnings];
@@ -163,7 +211,7 @@ export function buildPlan(input: PlanInput, evidence: Evidence, withheldSecretFi
   const aiProfile = detectAiStack(scan);
   if (blueprint) warnings.push(...blueprint.notes);
 
-  const services = applyBlueprint(input.services, blueprint).slice(0, 5);
+  const services = applyBlueprint(input.services, blueprint).slice(0, 5).map((service) => withPythonVersion(service, scan));
   const fixed = new Set(services.flatMap((service) => service.fixedEnv ?? []).map((item) => item.key));
   const generated = blueprint?.generated ?? [];
   // Only a backend can keep a provider key private, so only a backend gets one added.
@@ -190,6 +238,8 @@ export function buildPlan(input: PlanInput, evidence: Evidence, withheldSecretFi
   const primary = input.services.find((s) => s.role === "frontend") ?? input.services.find((s) => s.role === "backend");
   const platform = primary?.platform === "vercel" || primary?.platform === "render" ? primary.platform : null;
   const needsReview = input.needsReview || input.confidence === "low" || !primary;
+  const supported = !needsReview && unavailable.length === 0;
+  const readiness = withDeployTarget(input.readiness, supported, whyNotDeployable(evidence, unavailable, Boolean(primary)));
 
   return {
     projectName: evidence.projectName.slice(0, 100),
@@ -215,7 +265,7 @@ export function buildPlan(input: PlanInput, evidence: Evidence, withheldSecretFi
       `Scanned ${scan.files.length} files.`,
     ].map((line) => line.slice(0, 300)).slice(0, 20),
     warnings: warnings.map((line) => line.slice(0, 300)).slice(0, 20),
-    supported: !needsReview && unavailable.length === 0,
+    supported,
     needsReview,
     enabledPlatforms: PLATFORMS.filter((name) => enabled.includes(name)),
     ...(aiProfile ? { aiProfile } : {}),
@@ -223,7 +273,7 @@ export function buildPlan(input: PlanInput, evidence: Evidence, withheldSecretFi
     ...(generated.length > 0 ? { generatedEnvVars: generated.slice(0, 30) } : {}),
     ...renderYamlFor(evidence.projectName, services, requiredEnvVars, generated),
     ...(input.explanation ? { explanation: input.explanation } : {}),
-    ...(input.readiness ? { readiness: input.readiness } : {}),
+    ...(readiness ? { readiness } : {}),
     analysis: input.analysis,
   };
 }

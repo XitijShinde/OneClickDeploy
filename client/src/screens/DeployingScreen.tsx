@@ -97,13 +97,18 @@ export function DeployingScreen({
   const live = active.filter((service) => service.status === "live");
   const failed = active.find((service) => service.status === "failed");
 
+  // Refused or lost before any part began, so there is no progress to show.
+  const notStarted = phase === "failed" && active.length === 0;
+
   const headline = failed
     ? `${ROLE_NAMES[failed.role]} needs a fix`
     : running
       ? phase === "starting"
         ? "Starting the deploy"
         : "Deploying"
-      : "Finished";
+      : notStarted
+        ? "Not started"
+        : "Finished";
   const note =
     failed && live.length > 0
       ? `Your ${live.map((service) => ROLE_NAMES[service.role].toLowerCase()).join(" and ")} is safe and stays online while you fix the ${ROLE_NAMES[failed.role].toLowerCase()}.`
@@ -140,11 +145,10 @@ export function DeployingScreen({
           <div>
             <div className="flex items-baseline justify-between gap-4">
               <p className="font-medium">
-                {live.length} of {active.length || "…"} part
-                {active.length === 1 ? "" : "s"} live
+                {notStarted ? "Nothing was deployed" : `${live.length} of ${active.length || "…"} part${active.length === 1 ? "" : "s"} live`}
               </p>
               <p
-                className={`text-sm ${failed ? "text-bad-text" : "text-muted"}`}
+                className={`text-sm ${failed || notStarted ? "text-bad-text" : "text-muted"}`}
                 role="status"
                 aria-live="polite"
               >
@@ -162,7 +166,7 @@ export function DeployingScreen({
                     style={{
                       width: service
                         ? `${(service.status === "failed" ? 1 : progressOf(service)) * 100}%`
-                        : "4%",
+                        : notStarted ? "0%" : "4%",
                     }}
                   />
                 </span>

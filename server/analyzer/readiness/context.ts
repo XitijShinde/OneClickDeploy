@@ -1,8 +1,9 @@
 import { builtinModules } from "node:module";
 import path from "node:path";
+import type { Service } from "../../../shared/plan.js";
 import { parse } from "@babel/parser";
 import { LIMITS } from "../config.js";
-import { envTemplateNames, type Evidence } from "../evidence.js";
+import { ENV_TEMPLATE, envTemplateNames, type Evidence } from "../evidence.js";
 import { readCapped, type ScanResult } from "../scan.js";
 import type { EnvRef, ImportRef, PackageInfo, ReadinessContext, SourceFile } from "./types.js";
 
@@ -10,7 +11,7 @@ import type { EnvRef, ImportRef, PackageInfo, ReadinessContext, SourceFile } fro
 // project or re-detects a framework: that work already happened.
 
 const PARSED_FILE = /\.(js|jsx|ts|tsx|mjs|cjs)$/;
-const READ_FILE = /\.(js|jsx|ts|tsx|mjs|cjs|vue|svelte|json|html|css|ya?ml|toml|py|cfg|ini)$|(^|\/)\.env\.(example|sample|template)$|(^|\/)requirements[\w.-]*\.txt$/;
+const READ_FILE = /\.(js|jsx|ts|tsx|mjs|cjs|vue|svelte|json|html|css|ya?ml|toml|py|cfg|ini)$|(^|\/)requirements[\w.-]*\.txt$/;
 
 export const NODE_BUILTINS = new Set([...builtinModules, ...builtinModules.map((name) => `node:${name}`)]);
 
@@ -146,11 +147,11 @@ function collectAliasPrefixes(scan: ScanResult): string[] {
   return [...prefixes].filter(Boolean);
 }
 
-export function buildReadinessContext(scan: ScanResult, evidence: Evidence): ReadinessContext {
+export function buildReadinessContext(scan: ScanResult, evidence: Evidence, services: Service[] = []): ReadinessContext {
   const files: SourceFile[] = [];
   const envRefs: EnvRef[] = [];
 
-  for (const file of scan.files.filter((candidate) => READ_FILE.test(candidate.path)).slice(0, LIMITS.readinessFiles)) {
+  for (const file of scan.files.filter((candidate) => READ_FILE.test(candidate.path) || ENV_TEMPLATE.test(candidate.path)).slice(0, LIMITS.readinessFiles)) {
     const text = readCapped(scan.root, file.path, LIMITS.readinessFileBytes);
     const owner = ownerOf(file.path, evidence);
     const source: SourceFile = {
@@ -174,6 +175,7 @@ export function buildReadinessContext(scan: ScanResult, evidence: Evidence): Rea
     aliasPrefixes: collectAliasPrefixes(scan),
     envExample,
     envRefs,
+    services,
     realPathByLowercase: new Map(scan.files.map((file) => [file.path.toLowerCase(), file.path])),
   };
 }

@@ -198,7 +198,7 @@ describe("every check fires on its own fixture", () => {
     const found = from(readinessOf("broken-frontend-api-url").findings, "frontend-api-url");
 
     expect(found).toHaveLength(1);
-    expect(found[0]).toMatchObject({ severity: "blocker", file: "client" });
+    expect(found[0]).toMatchObject({ severity: "blocker", file: "client/src/api.js", line: 3 });
     expect(found[0].fix).toContain("VITE_API_URL");
 
     // The full-stack fixture's frontend never calls the backend, so asking it

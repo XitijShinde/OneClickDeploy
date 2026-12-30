@@ -131,7 +131,7 @@ export function VercelStatus({
             type="button"
             onClick={onConnect}
             disabled={connecting}
-            className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line-strong bg-surface-1 px-4 text-sm font-medium text-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-60"
+            className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line-strong bg-surface-1 px-4 text-sm font-medium whitespace-nowrap text-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-60"
           >
             {connecting && <Spinner />}
             <span>{connecting ? "Connecting…" : "Connect Vercel"}</span>
@@ -139,7 +139,7 @@ export function VercelStatus({
         ) : (
           <a
             href="/api/integrations/vercel/install"
-            className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line-strong bg-surface-1 px-4 text-sm font-medium text-text transition-colors hover:border-accent"
+            className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line-strong bg-surface-1 px-4 text-sm font-medium whitespace-nowrap text-text transition-colors hover:border-accent"
           >
             Connect Vercel
           </a>
@@ -153,7 +153,7 @@ export function VercelStatus({
               setPasteOpen(false);
             }}
             aria-expanded={setupOpen}
-            className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line-strong bg-surface-1 px-4 text-sm font-medium text-text transition-colors hover:border-line-strong"
+            className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-line-strong bg-surface-1 px-4 text-sm font-medium whitespace-nowrap text-text transition-colors hover:border-line-strong"
           >
             Connect Vercel
           </button>

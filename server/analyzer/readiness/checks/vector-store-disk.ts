@@ -1,3 +1,4 @@
+import { detectAiStack } from "../../aiStack.js";
 import { LIMITS } from "../../config.js";
 import { isCommentLine } from "../context.js";
 import type { Check, Finding } from "../types.js";
@@ -17,6 +18,7 @@ const WRITES_INDEX: { pattern: RegExp; what: string }[] = [
 
 export const vectorStoreDisk: Check = {
   id: "vector-store-disk",
+  appliesTo: (context) => (detectAiStack(context.scan)?.vectorStores.length ?? 0) > 0,
   run(context) {
     const findings: Finding[] = [];
 

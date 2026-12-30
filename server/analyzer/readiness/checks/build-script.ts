@@ -23,6 +23,7 @@ function vercelOutput(context: ReadinessContext, appDir: string): string | null 
 
 export const buildScript: Check = {
   id: "build-script",
+  appliesTo: (context) => context.evidence.apps.some((app) => app.role === "frontend" && app.type !== "static-html"),
   run(context) {
     const findings: Finding[] = [];
 

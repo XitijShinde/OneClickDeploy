@@ -346,7 +346,7 @@ describe("the deploy routes", () => {
         headers: authHeaders,
       });
       expect(response.status).toBe(400);
-      expect((await response.json()).error).toContain("blockers");
+      expect((await response.json()).error).toContain("The server listens on port 5000");
     } finally {
       close();
     }

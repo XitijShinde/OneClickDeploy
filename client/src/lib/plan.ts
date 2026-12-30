@@ -61,7 +61,7 @@ export function databaseHint(plan: Plan): string | null {
 
 // Mirrors the server's rule in analyzer/rules.ts (databaseSettings).
 export const isDatabaseSetting = (name: string) =>
-  /(^|_)(DATABASE|DB|MONGO|MONGODB|POSTGRES|POSTGRESQL|PG|MYSQL)_(URL|URI|CONNECTION_STRING|CONN_STRING|DSN|HOST|USER|USERNAME|PASSWORD|PASS|NAME)$/.test(name);
+  /(^|_)(DATABASE|DB|MONGO|MONGODB|ATLAS|POSTGRES|POSTGRESQL|PG|MYSQL)_(URL|URI|CONNECTION_STRING|CONN_STRING|DSN|HOST|USER|USERNAME|PASSWORD|PASS|NAME)$/.test(name);
 
 /** Required settings (AI keys, database settings, render.yaml secrets) that are still blank. */
 export function missingRequired(plan: Plan, values: Record<string, string>): string[] {
@@ -79,19 +79,28 @@ export function deployPlanOf(plan: Plan, vercelConnected: boolean, missing: stri
   const backend = hasDeployableBackend(plan);
   const hasFrontend = hasDeployableFrontend(plan);
   const website = hasFrontend && vercelConnected;
+  const blockers = blockersOf(plan.readiness?.findings ?? []);
   const notReady = plan.readiness?.verdict === "not_ready";
   const label = backend && website ? "Deploy both parts" : website ? "Deploy website" : backend ? "Deploy backend" : "Deploy";
 
   const reason = notReady
-    ? "Fix the blockers first. Deploy unlocks once every blocker is gone."
+    ? `Fix this first: ${blockers[0]?.title ?? "the blockers listed here"}.`
     : !plan.supported
-      ? "We can't deploy every part of this project yet."
+      ? "We couldn't work out how to deploy this project."
       : !backend && !website
         ? "Connect your Vercel account to deploy this website."
         : missing.length > 0
           ? `Type a value for ${missing.join(", ")} in Env variables first. The app can't start without ${missing.length === 1 ? "it" : "them"}.`
           : undefined;
   return { backend, website, label, canDeploy: !reason, reason };
+}
+
+/** The badge beside the score. "Ready to deploy" only ever appears when the
+ *  Deploy button is on, because both come from the same answer. */
+export function badgeFor(plan: Plan, canDeploy: boolean): string {
+  if (plan.readiness?.verdict === "not_ready" || !plan.supported) return "Not ready yet";
+  if (!canDeploy) return "Almost ready";
+  return warningsOf(plan.readiness?.findings ?? []).length > 0 ? "Ready, with warnings" : "Ready to deploy";
 }
 
 // A rough guide for the tab bar, from what Render and Vercel usually take.

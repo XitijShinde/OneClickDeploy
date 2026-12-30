@@ -3,6 +3,7 @@ import { browserAiKey } from "./browser-ai-key.js";
 import { buildScript } from "./build-script.js";
 import { corsLocalhost } from "./cors-localhost.js";
 import { databaseFile } from "./database-file.js";
+import { envFile } from "./env-file.js";
 import { envVars } from "./env-vars.js";
 import { frontendApiUrl } from "./frontend-api-url.js";
 import { gradioPort } from "./gradio-port.js";
@@ -16,6 +17,7 @@ import { localStorageCheck } from "./local-storage.js";
 import { machinePaths } from "./machine-paths.js";
 import { missingDependency } from "./missing-dependency.js";
 import { missingProdServer } from "./missing-prod-server.js";
+import { pythonApp, pythonImports, pythonModelFiles, pythonModelVersion, pythonRequirements } from "./python-project.js";
 import { spaRefresh404 } from "./spa-refresh-404.js";
 import { vectorStoreDisk } from "./vector-store-disk.js";
 
@@ -43,6 +45,14 @@ export const CHECKS: Check[] = [
   gradioPort,
   // Added for projects that ship their own database.
   databaseFile,
+  // Added for Python web apps, which have no package.json to check.
+  pythonRequirements,
+  pythonImports,
+  pythonApp,
+  pythonModelFiles,
+  pythonModelVersion,
+  // Added for start scripts that read a private settings file.
+  envFile,
 ];
 
 export {
@@ -50,6 +60,7 @@ export {
   buildScript,
   corsLocalhost,
   databaseFile,
+  envFile,
   envVars,
   frontendApiUrl,
   gradioPort,

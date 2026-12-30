@@ -12,6 +12,7 @@ const READS_ENV = /process\.env|import\.meta\.env|os\.getenv|os\.environ/;
 
 export const corsLocalhost: Check = {
   id: "cors-localhost",
+  appliesTo: (context) => context.evidence.apps.some((app) => app.role === "backend"),
   run(context) {
     const findings: Finding[] = [];
 

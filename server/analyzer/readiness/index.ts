@@ -1,4 +1,4 @@
-import type { Readiness } from "../../../shared/plan.js";
+import type { CheckResult, Readiness, Service } from "../../../shared/plan.js";
 import { LIMITS } from "../config.js";
 import type { Evidence } from "../evidence.js";
 import type { ScanResult } from "../scan.js";
@@ -23,19 +23,31 @@ function compareFindings(a: Finding, b: Finding): number {
   );
 }
 
-export function runReadiness(scan: ScanResult, evidence: Evidence, checks: Check[] = CHECKS): Readiness {
-  const context = buildReadinessContext(scan, evidence);
+// An "info" finding is a reminder, not a problem, so the check still passed.
+function statusOf(findings: Finding[], applies: boolean): CheckResult["status"] {
+  if (findings.some((finding) => finding.severity === "blocker")) return "fail";
+  if (findings.some((finding) => finding.severity === "warning")) return "warning";
+  return applies ? "pass" : "not_applicable";
+}
+
+export function runReadiness(scan: ScanResult, evidence: Evidence, checks: Check[] = CHECKS, services: Service[] = []): Readiness {
+  const context = buildReadinessContext(scan, evidence, services);
 
   const findings: Finding[] = [];
+  const results: CheckResult[] = [];
   for (const check of checks) {
     try {
-      findings.push(...check.run(context));
+      const found = check.run(context);
+      findings.push(...found);
+      results.push({ id: check.id, status: statusOf(found, check.appliesTo?.(context) ?? true) });
     } catch (error) {
-      // One broken check must never fail the whole analysis.
+      // One broken check must never fail the whole analysis. It didn't pass
+      // either, so it isn't counted.
+      results.push({ id: check.id, status: "not_applicable" });
       console.error(`Readiness check "${check.id}" failed:`, error instanceof Error ? error.message : "unknown error");
     }
   }
 
   const shown = findings.sort(compareFindings).slice(0, LIMITS.totalFindings);
-  return { ...buildVerdict(shown), findings: shown };
+  return { ...buildVerdict(shown), findings: shown, checks: results };
 }

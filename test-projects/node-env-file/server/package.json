@@ -1,0 +1,6 @@
+{
+  "name": "server",
+  "type": "module",
+  "scripts": { "start": "node --env-file=config.env server" },
+  "dependencies": { "cors": "^2.8.5", "express": "^4.22.3", "mongodb": "^6.3.0" }
+}

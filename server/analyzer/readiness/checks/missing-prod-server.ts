@@ -7,6 +7,7 @@ import type { Check, Finding } from "../types.js";
 
 export const missingProdServer: Check = {
   id: "missing-prod-server",
+  appliesTo: (context) => context.evidence.apps.some((app) => app.type === "python-backend"),
   run(context) {
     const findings: Finding[] = [];
 

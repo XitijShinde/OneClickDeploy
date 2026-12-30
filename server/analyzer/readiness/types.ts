@@ -1,4 +1,4 @@
-import type { Finding } from "../../../shared/plan.js";
+import type { Finding, Service } from "../../../shared/plan.js";
 import type { Evidence } from "../evidence.js";
 import type { ScanResult } from "../scan.js";
 
@@ -45,10 +45,14 @@ export type ReadinessContext = {
   aliasPrefixes: string[]; // Import prefixes from tsconfig paths or vite aliases.
   envExample: Set<string> | null; // null means the project has no .env.example.
   envRefs: EnvRef[];
+  services: Service[]; // What the plan will deploy. Empty when it isn't known.
   realPathByLowercase: Map<string, string>; // For case-sensitivity checks.
 };
 
 export type Check = {
   id: string;
+  // False when the project has nothing for this check to look at. It is then
+  // shown as "not applicable" and never counted as passed. Left out: always applies.
+  appliesTo?(context: ReadinessContext): boolean;
   run(context: ReadinessContext): Finding[];
 };

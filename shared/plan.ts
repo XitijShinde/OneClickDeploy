@@ -96,13 +96,21 @@ export const FindingSchema = z.object({
   fix: shortText,
   autoFixable: z.boolean(),
   plainExplanation: longText.optional(),
+  // A file the user can add as it is, such as a missing requirements.txt.
+  suggestedFile: z.object({ path: filePath, content: z.string().min(1).max(4000) }).optional(),
 });
+
+// How one check went. "not_applicable" means it has nothing to look at here,
+// such as a package.json check on a Python project, so it never counts as passed.
+export const CHECK_STATUSES = ["pass", "warning", "fail", "not_applicable"] as const;
+export const CheckResultSchema = z.object({ id: z.string().min(1).max(60), status: z.enum(CHECK_STATUSES) });
 
 // Deploy readiness. Optional, so plans without it still parse.
 export const ReadinessSchema = z.object({
   verdict: z.enum(["ready", "ready_with_warnings", "not_ready"]),
   score: z.number().int().min(0).max(100),
   findings: z.array(FindingSchema).max(50),
+  checks: z.array(CheckResultSchema).max(60).optional(), // Missing on older saved plans.
 });
 
 export const PlanSchema = z.object({
@@ -168,6 +176,7 @@ export type Plan = z.infer<typeof PlanSchema>;
 export type Service = z.infer<typeof ServiceSchema>;
 export type Explanation = z.infer<typeof ExplanationSchema>;
 export type Finding = z.infer<typeof FindingSchema>;
+export type CheckResult = z.infer<typeof CheckResultSchema>;
 export type AiProfile = z.infer<typeof AiProfileSchema>;
 export type Readiness = z.infer<typeof ReadinessSchema>;
 export type ProjectType = (typeof PROJECT_TYPES)[number];

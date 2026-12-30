@@ -13,6 +13,7 @@ const SUFFIXES = [
 
 export const importCase: Check = {
   id: "import-case",
+  appliesTo: (context) => context.files.some((file) => file.imports.length > 0),
   run(context) {
     const findings: Finding[] = [];
 

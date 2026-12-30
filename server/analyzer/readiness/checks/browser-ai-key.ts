@@ -14,6 +14,7 @@ const FIX = "Move the AI call to a small backend (Flask, FastAPI or Express) tha
 
 export const browserAiKey: Check = {
   id: "browser-ai-key",
+  appliesTo: (context) => context.evidence.apps.some((app) => app.role === "frontend"),
   run(context) {
     const findings: Finding[] = [];
     const reported = new Set<string>();

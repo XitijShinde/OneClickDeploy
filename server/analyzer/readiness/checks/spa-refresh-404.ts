@@ -9,11 +9,12 @@ const ROUTERS = ["react-router-dom", "react-router", "@tanstack/react-router"];
 
 export const spaRefresh404: Check = {
   id: "spa-refresh-404",
+  appliesTo: (context) => context.evidence.apps.some((app) => app.role === "frontend" && !app.servedBy && app.type !== "nextjs" && app.type !== "static-html"),
   run(context) {
     const findings: Finding[] = [];
 
     for (const app of context.evidence.apps) {
-      if (app.role !== "frontend" || app.type === "nextjs") continue; // Next.js routes server-side.
+      if (app.role !== "frontend" || app.type === "nextjs" || app.servedBy) continue; // Next.js and our own server route by themselves.
 
       const info = context.packages.find((candidate) => candidate.dir === app.dir);
       const router = ROUTERS.find((name) => info?.dependencies.has(name));

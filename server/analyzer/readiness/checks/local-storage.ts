@@ -11,6 +11,7 @@ const TEMP_PATH = /['"](?:\/tmp|\.?\/?tmp)\//;
 
 export const localStorageCheck: Check = {
   id: "local-storage",
+  appliesTo: (context) => context.evidence.apps.some((app) => app.role === "backend"),
   run(context) {
     const findings: Finding[] = [];
     const seen = new Set<string>();

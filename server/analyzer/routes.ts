@@ -8,10 +8,9 @@ import { analyzeProject, type AiMode, type ExplainMode } from "./analyze.js";
 import { LIMITS, enabledPlatforms } from "./config.js";
 import { UnsafeZipError, extractZip } from "./extract.js";
 import { countBySeverity } from "./readiness/index.js";
+import { ANALYZER_VERSION, savePlan } from "./savedPlan.js";
 import { addMissingSummary, streamAnalysis, type StreamEvent, type SummaryOptions } from "./stream.js";
 
-// Bumped whenever a saved plan would look different, so old ones are redone.
-const ANALYZER_VERSION = "6";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 type ProjectMeta = {
@@ -130,6 +129,7 @@ export function createAnalyzerRouter(dataDir: string): Router {
     // The same zip costs no tokens the second time.
     if (fs.existsSync(cachePath)) {
       const cached = PlanSchema.parse(JSON.parse(fs.readFileSync(cachePath, "utf8")));
+      savePlan(path.join(projectsDir, id), cached);
       res.json({ ...cached, analysis: { ...cached.analysis, cached: true, inputTokens: 0, outputTokens: 0, claudeCalls: 0 } } satisfies Plan);
       return;
     }
@@ -144,6 +144,7 @@ export function createAnalyzerRouter(dataDir: string): Router {
     // A failed AI explanation isn't worth saving: the next click should retry.
     const explainFailed = explain === "ai" && plan.explanation?.source !== "rules+ai";
     if (!explainFailed) fs.writeFileSync(cachePath, JSON.stringify(plan));
+    savePlan(path.join(projectsDir, id), plan);
     res.json(plan);
   });
 
@@ -189,6 +190,7 @@ export function createAnalyzerRouter(dataDir: string): Router {
     try {
       if (fs.existsSync(cachePath)) {
         const saved = PlanSchema.parse(JSON.parse(fs.readFileSync(cachePath, "utf8")));
+        savePlan(path.join(projectsDir, id), saved); // Before the page can offer Deploy.
         const completed = await replayCached(saved, send, {
           projectDir: path.join(projectsDir, id, "src"),
           signal: controller.signal,
@@ -203,7 +205,11 @@ export function createAnalyzerRouter(dataDir: string): Router {
             fileCount: meta.fileCount,
             signal: controller.signal,
           },
-          send,
+          (event) => {
+            // Saved before the page gets it, so Deploy always finds it.
+            if (event.event === "plan") savePlan(path.join(projectsDir, id), event.data.plan);
+            send(event);
+          },
         );
         if (plan && open) fs.writeFileSync(cachePath, JSON.stringify(plan));
       }
