@@ -47,6 +47,10 @@ export function saveFingerprint(dataDir: string, projectId: string, projectDir: 
   fs.writeFileSync(file, JSON.stringify(fingerprintOf(projectDir)));
 }
 
+export function deleteFingerprint(dataDir: string, projectId: string): void {
+  fs.rmSync(fingerprintFile(dataDir, projectId), { force: true });
+}
+
 function readFingerprint(dataDir: string, projectId: string): string[] {
   try {
     return JSON.parse(fs.readFileSync(fingerprintFile(dataDir, projectId), "utf8"));

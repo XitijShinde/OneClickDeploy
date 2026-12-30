@@ -55,12 +55,24 @@ function DeployWorkspace() {
   const { connection } = vercel;
   const earlier = usePreviousProject(projectId, user?.id ?? null, getAccessToken);
   const [resumedAfterLogin, setResumedAfterLogin] = useState(false);
+  const [accountNotice, setAccountNotice] = useState<string | null>(null);
   const claimingRef = useRef(false);
   const screen = screenOf(analysis, deployment);
 
-  // Surface Vercel OAuth cancellation or errors returned from /api/integrations/vercel/callback.
+  // Surface Vercel OAuth cancellation/errors or post-deletion confirmation.
   useEffect(() => {
     const url = new URL(window.location.href);
+    const deleted = url.searchParams.get("account_deleted");
+    if (deleted) {
+      url.searchParams.delete("account_deleted");
+      window.history.replaceState(null, "", url.toString());
+      setAccountNotice(
+        deleted === "pending"
+          ? "Your OneClick Deploy account was deleted. Remaining local cleanup will finish automatically. Hosted Vercel and Render websites remain online."
+          : "Your OneClick Deploy account has been deleted. Externally hosted Vercel and Render websites remain online.",
+      );
+    }
+
     const vercelErr = url.searchParams.get("vercel_error");
     if (!vercelErr) return;
     url.searchParams.delete("vercel_error");
@@ -70,11 +82,13 @@ function DeployWorkspace() {
         ? "Vercel authorization was cancelled. Click Connect Vercel to try again."
         : vercelErr === "forbidden"
           ? "Vercel authorization did not match your signed-in account. Please try again."
-          : vercelErr === "state"
-            ? "Your Vercel authorization session expired or was already used. Please try again."
-            : vercelErr === "storage"
-              ? "Connected to Vercel, but we could not save the connection securely. Please try again."
-              : "Could not finish connecting your Vercel account. Please try again.",
+          : vercelErr === "deleting"
+            ? "Account deletion is currently in progress."
+            : vercelErr === "state"
+              ? "Your Vercel authorization session expired or was already used. Please try again."
+              : vercelErr === "storage"
+                ? "Connected to Vercel, but we could not save the connection securely. Please try again."
+                : "Could not finish connecting your Vercel account. Please try again.",
     );
   }, [vercel.setError]);
 
@@ -210,7 +224,14 @@ function DeployWorkspace() {
           className="flex min-h-0 flex-1 animate-screen flex-col"
         >
           {screen === "upload" && (
-            <UploadScreen error={vercel.error ?? analysis.error} onFile={run} hideHeader updating={earlier.target?.name} onStopUpdating={earlier.clear} />
+            <UploadScreen
+              error={vercel.error ?? analysis.error}
+              notice={accountNotice}
+              onFile={run}
+              hideHeader
+              updating={earlier.target?.name}
+              onStopUpdating={earlier.clear}
+            />
           )}
           {screen === "analyzing" && (
             <AnalyzingScreen

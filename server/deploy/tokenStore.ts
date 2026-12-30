@@ -7,6 +7,7 @@ export type UserTokens = {
   installationId: string | null;
   teamId: string | null;
   expiresAt: number | null; // epoch milliseconds, or null if non-expiring
+  ownerUserId?: string | null;
 };
 
 type StoredEncryptedTokens = {
@@ -14,12 +15,16 @@ type StoredEncryptedTokens = {
   installationId: string | null;
   teamId: string | null;
   expiresAt: number | null;
+  ownerUserId?: string | null;
 };
 
 export interface TokenStore {
   set(key: string, tokens: UserTokens): void | Promise<void>;
   get(key: string): UserTokens | undefined | Promise<UserTokens | undefined>;
   delete(key: string): void | Promise<void>;
+  getOwner?(key: string): string | null | undefined;
+  deleteIfOwnedBy?(key: string, ownerUserId: string): boolean | Promise<boolean>;
+  deleteByOwner?(ownerUserId: string): number | Promise<number>;
   withRefreshLock<T>(key: string, fn: () => Promise<T>): Promise<T>;
 }
 
@@ -49,6 +54,7 @@ export class EncryptedTokenStore implements TokenStore {
       installationId: tokens.installationId,
       teamId: tokens.teamId,
       expiresAt: tokens.expiresAt,
+      ...(tokens.ownerUserId !== undefined ? { ownerUserId: tokens.ownerUserId } : {}),
     });
   }
 
@@ -61,11 +67,35 @@ export class EncryptedTokenStore implements TokenStore {
       installationId: record.installationId,
       teamId: record.teamId,
       expiresAt: record.expiresAt,
+      ...(record.ownerUserId !== undefined ? { ownerUserId: record.ownerUserId } : {}),
     };
+  }
+
+  getOwner(key: string): string | null | undefined {
+    if (!this.records.has(key)) return undefined;
+    return this.records.get(key)?.ownerUserId ?? null;
   }
 
   delete(key: string): void {
     this.records.delete(key);
+  }
+
+  deleteIfOwnedBy(key: string, ownerUserId: string): boolean {
+    if (!ownerUserId) return false;
+    const record = this.records.get(key);
+    if (!record || record.ownerUserId !== ownerUserId) return false;
+    this.delete(key);
+    return true;
+  }
+
+  deleteByOwner(ownerUserId: string): number {
+    if (!ownerUserId) return 0;
+    const matchingKeys: string[] = [];
+    for (const [key, record] of this.records.entries()) {
+      if (record.ownerUserId === ownerUserId) matchingKeys.push(key);
+    }
+    for (const key of matchingKeys) this.delete(key);
+    return matchingKeys.length;
   }
 
   async withRefreshLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -131,5 +161,17 @@ export class FileEncryptedTokenStore extends EncryptedTokenStore {
     const existed = this.records.has(key);
     super.delete(key);
     if (existed) this.persist();
+  }
+
+  override deleteByOwner(ownerUserId: string): number {
+    if (!ownerUserId) return 0;
+    const matchingKeys: string[] = [];
+    for (const [key, record] of this.records.entries()) {
+      if (record.ownerUserId === ownerUserId) matchingKeys.push(key);
+    }
+    if (matchingKeys.length === 0) return 0;
+    for (const key of matchingKeys) this.records.delete(key);
+    this.persist();
+    return matchingKeys.length;
   }
 }

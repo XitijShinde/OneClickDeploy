@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import session from "express-session";
 import { analyzerErrorHandler, createAnalyzerRouter } from "./analyzer/routes.js";
+import { createAccountCleanupQueue } from "./auth/cleanupQueue.js";
+import { deletionCoordinator } from "./auth/deletionLock.js";
 import { createCorsMiddleware } from "./auth/middleware.js";
 import { createAuthRouter } from "./auth/routes.js";
 import { createDashboardRouter } from "./dashboard/routes.js";
@@ -41,14 +43,31 @@ app.use(
 const tokenStore = new FileEncryptedTokenStore(path.join(dataDir, "vercel-tokens.json"));
 const hostingRepo = createSupabaseHostingAccountsRepository();
 const dashboardRepo = createSupabaseDashboardRepository();
-const deploymentStore = createDeploymentStore(dataDir);
+const deploymentStore = createDeploymentStore(dataDir, deletionCoordinator);
+const cleanupQueue = createAccountCleanupQueue({
+  dataDir,
+  deploymentStore,
+  tokenStore,
+  coordinator: deletionCoordinator,
+  isLegacyKeyShared: async (key, userId) => {
+    if (!hostingRepo.hasOtherUserWithInstallation) return true;
+    return hostingRepo.hasOtherUserWithInstallation(key, userId);
+  },
+});
+// Start durable local cleanup recovery synchronously before background workers
+// so pending deleted users are immediately blocked from stale writes.
+cleanupQueue.start();
+
 const projectsApi = createProjectsRouter({ repo: dashboardRepo, hostingRepo, store: deploymentStore });
 
 app.use("/api", createCorsMiddleware());
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true });
 });
-app.use("/api", createAuthRouter(dataDir));
+app.use(
+  "/api",
+  createAuthRouter(dataDir, {}, { deploymentStore, tokenStore, hostingRepo, dashboardRepo, cleanupQueue, coordinator: deletionCoordinator }),
+);
 app.use("/api", createDashboardRouter({ repo: dashboardRepo }));
 app.use("/api", createHostingRouter({ hostingRepo, tokenStore }));
 app.use("/api", projectsApi.router);

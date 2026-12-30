@@ -4,6 +4,7 @@ import { SAMPLES, loadSample } from "../lib/samples";
 
 type Props = {
   error: string | null;
+  notice?: string | null;
   onFile: (file: File) => void;
   hideHeader?: boolean;
   updating?: string; // The project picked in the dashboard to get this new version.
@@ -17,7 +18,7 @@ const STEPS = [
   ["Understand", "every log, in plain words"],
 ];
 
-export function UploadScreen({ error, onFile, hideHeader = false, updating, onStopUpdating }: Props) {
+export function UploadScreen({ error, notice, onFile, hideHeader = false, updating, onStopUpdating }: Props) {
   const [sampleError, setSampleError] = useState<string | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
 
@@ -63,6 +64,11 @@ export function UploadScreen({ error, onFile, hideHeader = false, updating, onSt
             </p>
           )}
           <DropZone onFile={onFile} />
+          {notice && !error && !sampleError && (
+            <p role="status" className="mt-3">
+              <Chip tone="ok">{notice}</Chip>
+            </p>
+          )}
           {(error || sampleError) && (
             <p role="alert" className="mt-3">
               <Chip tone="bad">{error ?? sampleError}</Chip>

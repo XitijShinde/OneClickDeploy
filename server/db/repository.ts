@@ -294,6 +294,7 @@ export interface DashboardRepository {
     projectId: string,
     operation: ProjectOperation,
   ): Promise<void>;
+  hasActiveOperationForUser?(userId: string, staleMs?: number): Promise<boolean>;
   findDeploymentByIdempotencyKey?(
     userId: string,
     projectId: string,
@@ -1210,6 +1211,23 @@ export function createSupabaseDashboardRepository(): DashboardRepository {
         .eq("id", projectId)
         .eq("user_id", userId)
         .eq("active_operation", operation);
+    },
+
+    async hasActiveOperationForUser(userId, staleMs = 15 * 60_000) {
+      const client = requireClient();
+      const staleIso = new Date(Date.now() - staleMs).toISOString();
+      const { data, error } = await client
+        .from("projects")
+        .select("id")
+        .eq("user_id", userId)
+        .not("active_operation", "is", null)
+        .gte("active_operation_started_at", staleIso)
+        .limit(1);
+      if (error) {
+        if (isMissingColumnError(error)) return false;
+        throw new Error("Failed to check active project operations.");
+      }
+      return Boolean(data && data.length > 0);
     },
 
     async findDeploymentByIdempotencyKey(userId, projectId, idempotencyKey) {

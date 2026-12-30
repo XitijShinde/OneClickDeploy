@@ -1,4 +1,5 @@
 import type { AiProvider } from "../analyzer/ai/index.js";
+import { deletionCoordinator, type UserDeletionCoordinator } from "../auth/deletionLock.js";
 import type { HostingAccountsRepository } from "../db/hostingAccounts.js";
 import type {
   ComponentDeploymentRecord,
@@ -79,6 +80,7 @@ export type ProjectManagerDeps = {
   pollMs?: number;
   redeployTimeoutMs?: number;
   now?: () => number;
+  coordinator?: UserDeletionCoordinator;
 };
 
 export type SyncProjectResult = {
@@ -268,9 +270,22 @@ async function resolveUserVercelAuth(
 
 export function createProjectManager(deps: ProjectManagerDeps) {
   const now = deps.now ?? Date.now;
+  const coordinator = deps.coordinator ?? deletionCoordinator;
   const inFlightProjectSync = new Map<string, Promise<SyncProjectResult>>();
   const lastSyncByUser = new Map<string, number>();
   const backoffUntilByUser = new Map<string, number>();
+
+  function beginUserOp(userId: string): () => void {
+    const release = coordinator.tryBeginUserOperation(userId);
+    if (!release) {
+      throw new ProjectManagerError(
+        "Account deletion is currently in progress.",
+        409,
+        "account_deletion_in_progress",
+      );
+    }
+    return release;
+  }
 
   async function markInvalidAuth(userId: string): Promise<void> {
     await deps.hostingRepo
@@ -298,58 +313,73 @@ export function createProjectManager(deps: ProjectManagerDeps) {
   // Phase 3C: Rename / Archive / Restore (local OneClickDeploy metadata only)
   // ---------------------------------------------------------------------------
   async function renameProject(userId: string, projectId: string, rawName: unknown): Promise<ProjectRecord> {
-    const name = typeof rawName === "string" ? rawName.trim() : "";
-    if (name.length < 1 || name.length > 120) {
-      throw new ProjectManagerError("Project name must be between 1 and 120 characters.", 400, "invalid_name");
+    const release = beginUserOp(userId);
+    try {
+      const name = typeof rawName === "string" ? rawName.trim() : "";
+      if (name.length < 1 || name.length > 120) {
+        throw new ProjectManagerError("Project name must be between 1 and 120 characters.", 400, "invalid_name");
+      }
+      await ensureProjectWithDeployments(userId, projectId);
+      const updated = await deps.repo.updateProjectMetadata?.(userId, projectId, { name });
+      if (!updated) throw new ProjectManagerError("Project not found.", 404, "not_found");
+      await deps.repo.recordOperation?.({
+        userId,
+        projectId,
+        provider: "vercel",
+        operation: "rename",
+        status: "succeeded",
+        detail: `Renamed project to "${name}".`,
+      });
+      return updated;
+    } finally {
+      release();
     }
-    await ensureProjectWithDeployments(userId, projectId);
-    const updated = await deps.repo.updateProjectMetadata?.(userId, projectId, { name });
-    if (!updated) throw new ProjectManagerError("Project not found.", 404, "not_found");
-    await deps.repo.recordOperation?.({
-      userId,
-      projectId,
-      provider: "vercel",
-      operation: "rename",
-      status: "succeeded",
-      detail: `Renamed project to "${name}".`,
-    });
-    return updated;
   }
 
   async function archiveProject(userId: string, projectId: string): Promise<ProjectRecord> {
-    const { project } = await ensureProjectWithDeployments(userId, projectId);
-    if (project.archivedAt) return project;
-    const updated = await deps.repo.updateProjectMetadata?.(userId, projectId, {
-      archivedAt: new Date(now()).toISOString(),
-    });
-    if (!updated) throw new ProjectManagerError("Project not found.", 404, "not_found");
-    await deps.repo.recordOperation?.({
-      userId,
-      projectId,
-      provider: "vercel",
-      operation: "archive",
-      status: "succeeded",
-      detail: "Archived from dashboard without affecting hosted websites.",
-    });
-    return updated;
+    const release = beginUserOp(userId);
+    try {
+      const { project } = await ensureProjectWithDeployments(userId, projectId);
+      if (project.archivedAt) return project;
+      const updated = await deps.repo.updateProjectMetadata?.(userId, projectId, {
+        archivedAt: new Date(now()).toISOString(),
+      });
+      if (!updated) throw new ProjectManagerError("Project not found.", 404, "not_found");
+      await deps.repo.recordOperation?.({
+        userId,
+        projectId,
+        provider: "vercel",
+        operation: "archive",
+        status: "succeeded",
+        detail: "Archived from dashboard without affecting hosted websites.",
+      });
+      return updated;
+    } finally {
+      release();
+    }
   }
 
   async function restoreProject(userId: string, projectId: string): Promise<ProjectRecord> {
-    const { project } = await ensureProjectWithDeployments(userId, projectId);
-    if (!project.archivedAt) return project;
-    const updated = await deps.repo.updateProjectMetadata?.(userId, projectId, {
-      archivedAt: null,
-    });
-    if (!updated) throw new ProjectManagerError("Project not found.", 404, "not_found");
-    await deps.repo.recordOperation?.({
-      userId,
-      projectId,
-      provider: "vercel",
-      operation: "restore",
-      status: "succeeded",
-      detail: "Restored project to active dashboard.",
-    });
-    return updated;
+    const release = beginUserOp(userId);
+    try {
+      const { project } = await ensureProjectWithDeployments(userId, projectId);
+      if (!project.archivedAt) return project;
+      const updated = await deps.repo.updateProjectMetadata?.(userId, projectId, {
+        archivedAt: null,
+      });
+      if (!updated) throw new ProjectManagerError("Project not found.", 404, "not_found");
+      await deps.repo.recordOperation?.({
+        userId,
+        projectId,
+        provider: "vercel",
+        operation: "restore",
+        status: "succeeded",
+        detail: "Restored project to active dashboard.",
+      });
+      return updated;
+    } finally {
+      release();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -364,8 +394,9 @@ export function createProjectManager(deps: ProjectManagerDeps) {
     providerProjectName: string | null;
     auth: VercelAuth;
     operationId: string | null;
+    releaseUserOp?: () => void;
   }): Promise<void> {
-    const { userId, project, runtimeId, dbDeploymentId, providerDeploymentId, providerProjectName, auth, operationId } = params;
+    const { userId, project, runtimeId, dbDeploymentId, providerDeploymentId, providerProjectName, auth, operationId, releaseUserOp } = params;
     const startedAt = now();
     const extraSecrets = [auth.token];
     const clean = (text: string, maxLen = 500) => sanitizeSensitiveText(text, extraSecrets, maxLen);
@@ -437,15 +468,17 @@ export function createProjectManager(deps: ProjectManagerDeps) {
       const completedAt = new Date(now()).toISOString();
       if (!finished) {
         const message = "The Vercel redeployment didn't finish in ten minutes.";
-        await deps.repo.updateDeploymentById?.(userId, dbDeploymentId, {
-          status: "failed",
-          errorSummary: message,
-          completedAt,
-          extraSecrets,
-        });
-        if (operationId) await deps.repo.updateOperation?.(operationId, "failed", message);
-        deps.store.addEvent(runtimeId, { role: "frontend", platform: "vercel", stage: "failed", status: "failed", detail: message });
-        deps.store.finish(runtimeId, { status: "failed", services: [], error: { message, logs: [] }, historySaved: true });
+        if (!coordinator.isUserDeletingOrDeleted(userId)) {
+          await deps.repo.updateDeploymentById?.(userId, dbDeploymentId, {
+            status: "failed",
+            errorSummary: message,
+            completedAt,
+            extraSecrets,
+          });
+          if (operationId) await deps.repo.updateOperation?.(operationId, "failed", message);
+          deps.store.addEvent(runtimeId, { role: "frontend", platform: "vercel", stage: "failed", status: "failed", detail: message });
+          deps.store.finish(runtimeId, { status: "failed", services: [], error: { message, logs: [] }, historySaved: true });
+        }
         return;
       }
 
@@ -501,6 +534,7 @@ export function createProjectManager(deps: ProjectManagerDeps) {
           }
         }
 
+        if (coordinator.isUserDeletingOrDeleted(userId)) return;
         await deps.repo.updateDeploymentById?.(userId, dbDeploymentId, {
           status: finalStatus,
           providerDeploymentId,
@@ -521,7 +555,9 @@ export function createProjectManager(deps: ProjectManagerDeps) {
         return;
       }
 
+      if (coordinator.isUserDeletingOrDeleted(userId)) return;
       const reach = finished.url ? await checkUrlReachable(finished.url, deps.fetchImpl) : null;
+      if (coordinator.isUserDeletingOrDeleted(userId)) return;
       await deps.repo.updateDeploymentById?.(userId, dbDeploymentId, {
         status: "live",
         providerDeploymentId,
@@ -573,19 +609,22 @@ export function createProjectManager(deps: ProjectManagerDeps) {
         err instanceof VercelApiError ? err.message : "Redeployment stopped unexpectedly while monitoring Vercel.",
         400,
       );
-      await deps.repo
-        .updateDeploymentById?.(userId, dbDeploymentId, {
-          status: "failed",
-          errorSummary: message,
-          completedAt: new Date(now()).toISOString(),
-          extraSecrets,
-        })
-        .catch(() => {});
-      if (operationId) await deps.repo.updateOperation?.(operationId, "failed", message);
-      deps.store.addEvent(runtimeId, { role: "frontend", platform: "vercel", stage: "failed", status: "failed", detail: message });
-      deps.store.finish(runtimeId, { status: "failed", services: [], error: { message, logs: [] }, historySaved: true });
+      if (!coordinator.isUserDeletingOrDeleted(userId)) {
+        await deps.repo
+          .updateDeploymentById?.(userId, dbDeploymentId, {
+            status: "failed",
+            errorSummary: message,
+            completedAt: new Date(now()).toISOString(),
+            extraSecrets,
+          })
+          .catch(() => {});
+        if (operationId) await deps.repo.updateOperation?.(operationId, "failed", message);
+        deps.store.addEvent(runtimeId, { role: "frontend", platform: "vercel", stage: "failed", status: "failed", detail: message });
+        deps.store.finish(runtimeId, { status: "failed", services: [], error: { message, logs: [] }, historySaved: true });
+      }
     } finally {
       await deps.repo.releaseOperationLock?.(userId, project.id, "redeploy").catch(() => {});
+      releaseUserOp?.();
     }
   }
 
@@ -649,7 +688,18 @@ export function createProjectManager(deps: ProjectManagerDeps) {
       );
     }
 
+    const releaseUserOp = coordinator.tryBeginUserOperation(userId);
+    if (!releaseUserOp) {
+      await deps.repo.releaseOperationLock?.(userId, projectId, "redeploy").catch(() => {});
+      throw new ProjectManagerError(
+        "Account deletion is currently in progress.",
+        409,
+        "account_deletion_in_progress",
+      );
+    }
+
     let opId: string | null = null;
+    let handedOff = false;
     try {
       const auth = await resolveUserVercelAuth(userId, deps);
       const source = options.sourceDeploymentId
@@ -886,6 +936,7 @@ export function createProjectManager(deps: ProjectManagerDeps) {
         detail: "Queued redeployment from the existing Vercel deployment",
       });
 
+      handedOff = true;
       const done = watchRedeploy({
         userId,
         project,
@@ -895,6 +946,7 @@ export function createProjectManager(deps: ProjectManagerDeps) {
         providerProjectName: created.name ?? verifiedProjectName,
         auth,
         operationId: opId,
+        releaseUserOp,
       });
 
       return {
@@ -913,6 +965,7 @@ export function createProjectManager(deps: ProjectManagerDeps) {
       if (opId && !(err instanceof ProjectManagerError && err.outcomeUnknown)) {
         await deps.repo.updateOperation?.(opId, "failed", err instanceof Error ? err.message : "Redeploy failed.");
       }
+      if (!handedOff) releaseUserOp();
       throw err;
     }
   }
@@ -959,6 +1012,16 @@ export function createProjectManager(deps: ProjectManagerDeps) {
         "Another redeployment or deletion is already in progress for this project. Wait for it to finish.",
         409,
         "operation_in_progress",
+      );
+    }
+
+    const releaseUserOp = coordinator.tryBeginUserOperation(userId);
+    if (!releaseUserOp) {
+      await deps.repo.releaseOperationLock?.(userId, projectId, "delete").catch(() => {});
+      throw new ProjectManagerError(
+        "Account deletion is currently in progress.",
+        409,
+        "account_deletion_in_progress",
       );
     }
 
@@ -1164,6 +1227,7 @@ export function createProjectManager(deps: ProjectManagerDeps) {
       };
     } finally {
       await deps.repo.releaseOperationLock?.(userId, projectId, "delete").catch(() => {});
+      releaseUserOp();
     }
   }
 
@@ -1180,6 +1244,8 @@ export function createProjectManager(deps: ProjectManagerDeps) {
     if (existing) return existing;
 
     const task = (async (): Promise<SyncProjectResult> => {
+      const releaseUserOp = beginUserOp(userId);
+      try {
       const { project, deployments } = await ensureProjectWithDeployments(userId, projectId);
       const vercelDeps = vercelDeploymentsOf(deployments);
       if (vercelDeps.length === 0) {
@@ -1432,6 +1498,9 @@ export function createProjectManager(deps: ProjectManagerDeps) {
         lastSyncedAt: syncedAt,
         updatedDeployments,
       };
+      } finally {
+        releaseUserOp();
+      }
     })();
 
     inFlightProjectSync.set(key, task);
@@ -1447,6 +1516,8 @@ export function createProjectManager(deps: ProjectManagerDeps) {
     options: { mode?: "manual" | "auto" } = {},
   ): Promise<SyncDashboardResult> {
     const mode = options.mode ?? "manual";
+    const releaseUserOp = beginUserOp(userId);
+    try {
     const cooldownMs = mode === "auto" ? AUTO_SYNC_COOLDOWN_MS : MANUAL_SYNC_COOLDOWN_MS;
     const lastRun = lastSyncByUser.get(userId) ?? 0;
     const currentMs = now();
@@ -1509,6 +1580,9 @@ export function createProjectManager(deps: ProjectManagerDeps) {
       lastSyncedAt: new Date(currentMs).toISOString(),
       ...(note ? { note } : {}),
     };
+    } finally {
+      releaseUserOp();
+    }
   }
 
   /**

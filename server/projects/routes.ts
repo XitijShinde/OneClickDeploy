@@ -1,4 +1,5 @@
 import express, { Router } from "express";
+import type { UserDeletionCoordinator } from "../auth/deletionLock.js";
 import { createRequireAuth, type AuthMiddlewareOptions } from "../auth/middleware.js";
 import type { HostingAccountsRepository } from "../db/hostingAccounts.js";
 import type { DashboardRepository } from "../db/repository.js";
@@ -22,6 +23,7 @@ export type ProjectsRouterOptions = {
   syncRateLimit?: RateLimitOptions;
   pollMs?: number;
   redeployTimeoutMs?: number;
+  coordinator?: UserDeletionCoordinator;
 };
 
 function sendError(res: express.Response, err: unknown, fallback: string): void {
@@ -55,6 +57,7 @@ export function createProjectsRouter(options: ProjectsRouterOptions) {
     fetchImpl: options.fetchImpl,
     pollMs: options.pollMs,
     redeployTimeoutMs: options.redeployTimeoutMs,
+    coordinator: options.coordinator,
   });
 
   const requireAuth = createRequireAuth(options.auth);

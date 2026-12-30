@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { Session, User } from "@supabase/supabase-js";
+import { clearPendingReauth, savePendingReauth } from "./accountDeletion";
 import { friendlyAuthError } from "./authErrors";
 import { clearPendingDeployProject, savePostLoginRedirect } from "./pendingDeploy";
 import { safeRedirectPath } from "./redirect";
@@ -15,15 +16,39 @@ export type AppUser = {
 
 type AuthResult = { error: string | null; retryAfterSec?: number };
 
+export type ReauthStatusResult = {
+  recentReauth: boolean;
+  method: string | null;
+  authenticatedAt: string | null;
+  expiresInSec: number;
+  reason?: string;
+};
+
+export type DeleteAccountResult = {
+  ok: boolean;
+  alreadyDeleted?: boolean;
+  cleanupPending?: boolean;
+  cleanupWarning?: string;
+  error?: string;
+  code?: string;
+  outcomeUnknown?: boolean;
+};
+
 type AuthContextValue = {
   user: AppUser | null;
   session: Session | null;
   loading: boolean;
   configured: boolean;
   signInWithGoogle: (nextPath?: string) => Promise<AuthResult>;
+  reauthenticateWithGoogle: (expectedUserId: string) => Promise<AuthResult>;
   sendEmailOtp: (email: string) => Promise<AuthResult>;
+  sendReauthEmailOtp: (email: string) => Promise<AuthResult>;
   verifyEmailOtp: (email: string, token: string) => Promise<AuthResult>;
+  verifyReauthEmailOtp: (email: string, token: string, expectedUserId: string) => Promise<AuthResult>;
+  checkReauthStatus: () => Promise<ReauthStatusResult>;
+  deleteAccount: (confirm: string) => Promise<DeleteAccountResult>;
   signOut: () => Promise<void>;
+  localSignOut: () => Promise<void>;
   getAccessToken: () => Promise<string | null>;
 };
 
@@ -149,9 +174,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async (): Promise<void> => {
     clearPendingDeployProject();
+    clearPendingReauth();
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
     if (supabase) {
       await supabase.auth.signOut().catch(() => {});
+    }
+    setSession(null);
+  }, []);
+
+  const localSignOut = useCallback(async (): Promise<void> => {
+    clearPendingDeployProject();
+    clearPendingReauth();
+    if (supabase) {
+      await supabase.auth.signOut({ scope: "local" }).catch(() => {});
     }
     setSession(null);
   }, []);
@@ -162,6 +197,117 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return data.session?.access_token ?? null;
   }, []);
 
+  const reauthenticateWithGoogle = useCallback(async (expectedUserId: string): Promise<AuthResult> => {
+    if (!supabase) return { error: NOT_CONFIGURED_MESSAGE };
+    savePendingReauth(expectedUserId);
+    const safeNext = "/profile?reauth=delete";
+    savePostLoginRedirect(safeNext);
+
+    const callbackUrl = new URL("/auth/callback", window.location.origin);
+    callbackUrl.searchParams.set("next", safeNext);
+
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: "google",
+      options: {
+        redirectTo: callbackUrl.toString(),
+        queryParams: { prompt: "select_account" },
+      },
+    });
+    if (error) {
+      clearPendingReauth();
+      return { error: friendlyAuthError(error.message, error.status, error.code).message };
+    }
+    return { error: null };
+  }, []);
+
+  const sendReauthEmailOtp = useCallback(async (email: string): Promise<AuthResult> => {
+    if (!supabase) return { error: NOT_CONFIGURED_MESSAGE };
+    const normalized = email.trim().toLowerCase();
+    // Prevent accidental account creation during reauthentication.
+    const { error } = await supabase.auth.signInWithOtp({
+      email: normalized,
+      options: { shouldCreateUser: false },
+    });
+    if (!error) return { error: null };
+    const mapped = friendlyAuthError(error.message, error.status, error.code);
+    return { error: mapped.message, retryAfterSec: mapped.retryAfterSec };
+  }, []);
+
+  const verifyReauthEmailOtp = useCallback(
+    async (email: string, token: string, expectedUserId: string): Promise<AuthResult> => {
+      if (!supabase) return { error: NOT_CONFIGURED_MESSAGE };
+      const normalized = email.trim().toLowerCase();
+      const code = token.replace(/\D/g, "").slice(0, 6);
+      if (code.length !== 6) return { error: "Enter the full 6-digit verification code." };
+
+      const { data, error } = await supabase.auth.verifyOtp({
+        email: normalized,
+        token: code,
+        type: "email",
+      });
+      if (error) {
+        const mapped = friendlyAuthError(error.message, error.status, error.code);
+        return { error: mapped.message, retryAfterSec: mapped.retryAfterSec };
+      }
+      if (!data.user || data.user.id !== expectedUserId) {
+        return {
+          error:
+            "The verified email code did not match your signed-in account. Deletion was aborted.",
+        };
+      }
+      if (data.session) setSession(data.session);
+      return { error: null };
+    },
+    [],
+  );
+
+  const checkReauthStatus = useCallback(async (): Promise<ReauthStatusResult> => {
+    const token = await getAccessToken();
+    if (!token) {
+      return { recentReauth: false, method: null, authenticatedAt: null, expiresInSec: 0, reason: "missing_token" };
+    }
+    const response = await fetch("/api/auth/reauth-status", {
+      headers: { Authorization: `Bearer ${token}` },
+      credentials: "same-origin",
+    });
+    if (!response.ok) {
+      return { recentReauth: false, method: null, authenticatedAt: null, expiresInSec: 0, reason: "unavailable" };
+    }
+    return (await response.json()) as ReauthStatusResult;
+  }, [getAccessToken]);
+
+  const deleteAccount = useCallback(
+    async (confirm: string): Promise<DeleteAccountResult> => {
+      const token = await getAccessToken();
+      if (!token) return { ok: false, error: "Please sign in again to continue.", code: "unauthenticated" };
+      const response = await fetch("/api/auth/account", {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        credentials: "same-origin",
+        body: JSON.stringify({ confirm }),
+      });
+      const body = (await response.json().catch(() => ({}))) as Partial<DeleteAccountResult>;
+      if (!response.ok) {
+        return {
+          ok: false,
+          error: body.error ?? "Could not delete your account. Please try again.",
+          code: body.code,
+          outcomeUnknown: body.outcomeUnknown,
+        };
+      }
+      return {
+        ok: true,
+        alreadyDeleted: body.alreadyDeleted,
+        cleanupPending: body.cleanupPending,
+        cleanupWarning: body.cleanupWarning,
+      };
+    },
+    [getAccessToken],
+  );
+
   const value = useMemo<AuthContextValue>(
     () => ({
       user,
@@ -169,12 +315,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loading,
       configured: isSupabaseConfigured,
       signInWithGoogle,
+      reauthenticateWithGoogle,
       sendEmailOtp,
+      sendReauthEmailOtp,
       verifyEmailOtp,
+      verifyReauthEmailOtp,
+      checkReauthStatus,
+      deleteAccount,
       signOut,
+      localSignOut,
       getAccessToken,
     }),
-    [user, session, loading, signInWithGoogle, sendEmailOtp, verifyEmailOtp, signOut, getAccessToken],
+    [
+      user,
+      session,
+      loading,
+      signInWithGoogle,
+      reauthenticateWithGoogle,
+      sendEmailOtp,
+      sendReauthEmailOtp,
+      verifyEmailOtp,
+      verifyReauthEmailOtp,
+      checkReauthStatus,
+      deleteAccount,
+      signOut,
+      localSignOut,
+      getAccessToken,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

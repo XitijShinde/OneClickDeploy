@@ -12,6 +12,7 @@ declare global {
   namespace Express {
     interface Request {
       authUser?: AuthUser;
+      authToken?: string;
     }
   }
 }
@@ -67,6 +68,7 @@ export function createRequireAuth(options: AuthMiddlewareOptions = {}): RequestH
     }
 
     req.authUser = user;
+    req.authToken = token;
     next();
   };
 }
@@ -109,8 +111,8 @@ export function createCorsMiddleware(allowed: Set<string> = allowedCorsOrigins()
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Credentials", "true");
-      res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
     }
 
     if (req.method === "OPTIONS") {

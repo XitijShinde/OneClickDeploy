@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import express, { Router, type Request, type Response } from "express";
 import type { DeployEvent, Deployment, Plan } from "../../shared/plan.js";
+import { deletionCoordinator, type UserDeletionCoordinator } from "../auth/deletionLock.js";
 import { createRequireAuth, type AuthMiddlewareOptions } from "../auth/middleware.js";
 import { analyzeProject } from "../analyzer/analyze.js";
 import {
@@ -50,6 +51,7 @@ export type DeployRouterOptions = {
   auth?: AuthMiddlewareOptions;
   dashboardRepo?: DashboardRepository;
   hostingRepo?: HostingAccountsRepository;
+  coordinator?: UserDeletionCoordinator;
 };
 
 function sanitizeEvent(event: DeployEvent): DeployEvent {
@@ -143,6 +145,7 @@ export function createDeployRouter(
   const limiter = createDeployRateLimiter(options.rateLimit);
   const dashboardRepo = options.dashboardRepo ?? createSupabaseDashboardRepository();
   const hostingRepo = options.hostingRepo ?? createSupabaseHostingAccountsRepository();
+  const coordinator = options.coordinator ?? deletionCoordinator;
 
   /** The upload's details, or null after answering why this user can't use it. */
   const openUpload = (req: Request, res: Response): { id: string; metaPath: string; meta: ProjectMeta } | null => {
@@ -199,6 +202,23 @@ export function createDeployRouter(
   });
 
   router.post("/projects/:id/deploy", requireAuth, express.json({ limit: "64kb" }), limiter, async (req, res) => {
+    // The account can't be deleted until this deploy has finished.
+    const releaseUserOp = coordinator.tryBeginUserOperation(req.authUser!.id);
+    if (!releaseUserOp) {
+      res.status(409).json({ error: "Account deletion is currently in progress.", code: "account_deletion_in_progress" });
+      return;
+    }
+    let started: StartedDeploy | undefined;
+    try {
+      started = await startDeploy(req, res);
+    } finally {
+      if (started) void started.finished.finally(releaseUserOp);
+      else releaseUserOp();
+    }
+  });
+
+  /** Checks the request and starts the deploy, or answers why it can't. */
+  async function startDeploy(req: Request, res: Response): Promise<StartedDeploy | undefined> {
     const upload = openUpload(req, res);
     if (!upload) return;
     const { id, metaPath, meta } = upload;
@@ -360,15 +380,17 @@ export function createDeployRouter(
 
     // Deliberately not awaited: the reply has already been sent.
     const cacheDir = path.join(dataDir, "cache");
-    void runDeployment(
+    const finished = runDeployment(
       record.id,
       { projectDir, projectName, plan, cacheDir, envVars: { ...update?.keptEnv, ...envVars }, vercel, target: update?.target, ...(siteName ? { siteName } : {}) },
       store,
       initialHistorySaved ? { userId, repo: dashboardRepo, components, hostingRepo } : undefined,
+      coordinator,
     ).finally(() => {
       if (update) void dashboardRepo.releaseOperationLock?.(userId, update.project.id, "redeploy").catch(() => {});
     });
-  });
+    return { finished };
+  }
 
   // The signed-in user's own deployments, newest first, without the logs.
   router.get("/deployments", requireAuth, (req, res) => {
@@ -513,6 +535,9 @@ export function createDeployRouter(
   return router;
 }
 
+// Wrapped in an object so that awaiting startDeploy doesn't wait for the deploy.
+type StartedDeploy = { finished: Promise<void> };
+
 type PersistenceContext = {
   userId: string;
   repo: DashboardRepository;
@@ -529,6 +554,7 @@ export async function runDeployment(
   options: Pick<DeployAllOptions, "projectDir" | "projectName" | "plan" | "cacheDir" | "envVars" | "vercel" | "target" | "siteName">,
   store: DeploymentStore,
   persistence?: PersistenceContext,
+  coordinator: UserDeletionCoordinator = deletionCoordinator,
 ): Promise<void> {
   const extraSecrets = [
     ...Object.values(options.envVars ?? {}),
@@ -543,11 +569,12 @@ export async function runDeployment(
   let queue: Promise<void> = Promise.resolve();
 
   const enqueueUpdate = (update: ComponentUpdate) => {
-    if (!persistence) return;
+    if (!persistence || coordinator.isUserDeletingOrDeleted(persistence.userId)) return;
     if (update.status === "live" || update.status === "failed" || update.status === "cancelled") {
       finalized.add(`${update.provider}:${update.componentType}`);
     }
     queue = queue.then(async () => {
+      if (coordinator.isUserDeletingOrDeleted(persistence.userId)) return;
       try {
         await persistence.repo.updateComponentDeployment(
           persistence.userId,
